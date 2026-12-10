@@ -1,0 +1,770 @@
+import os
+import re
+import calendar
+from datetime import datetime, timezone, timedelta
+from email.utils import parsedate_to_datetime
+from urllib.parse import urljoin, urlparse, urlunparse, parse_qsl, urlencode
+import requests
+import feedparser
+from bs4 import BeautifulSoup
+import urllib3
+import config
+
+try:
+    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+except Exception:
+    pass
+
+IRAN_TZ = timezone(timedelta(hours=3, minutes=30))
+
+MAX_NEWS_AGE_DAYS = int(
+    os.getenv("MAX_NEWS_AGE_DAYS", str(getattr(config, "MAX_NEWS_AGE_DAYS", 0)))
+)
+MIDNIGHT_GRACE_MINUTES = 90
+
+JALALI_MONTH_NAMES = [
+    "فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور",
+    "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند",
+]
+
+JALALI_WEEKDAY_NAMES = [
+    "دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه", "شنبه", "یکشنبه",
+]
+
+PERSIAN_MONTH_MAP = {
+    "فروردین": 1,
+    "اردیبهشت": 2,
+    "اردی بهشت": 2,
+    "خرداد": 3,
+    "تیر": 4,
+    "مرداد": 5,
+    "شهریور": 6,
+    "مهر": 7,
+    "ابان": 8,
+    "آبان": 8,
+    "اذر": 9,
+    "آذر": 9,
+    "دی": 10,
+    "بهمن": 11,
+    "اسفند": 12,
+}
+
+HTTP_SESSION = requests.Session()
+HTTP_SESSION.headers.update(config.HEADERS)
+
+
+def gregorian_to_jalali(gy, gm, gd):
+    """تبدیل دقیق تاریخ میلادی به شمسی با پایتون خالص"""
+    g_d_m = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
+    gy2 = (gy + 1) if (gm > 2) else gy
+    days = (
+        355666
+        + (365 * gy)
+        + ((gy2 + 3) // 4)
+        - ((gy2 + 99) // 100)
+        + ((gy2 + 399) // 400)
+        + gd
+        + g_d_m[gm - 1]
+    )
+    jy = -1595 + (33 * (days // 12053))
+    days %= 12053
+    jy += 4 * (days // 1461)
+    days %= 1461
+    if days > 365:
+        jy += (days - 1) // 365
+        days = (days - 1) % 365
+    if days < 186:
+        jm = 1 + (days // 31)
+        jd = 1 + (days % 31)
+    else:
+        jm = 7 + ((days - 186) // 30)
+        jd = 1 + ((days - 186) % 30)
+    return jy, jm, jd
+
+
+def jalali_to_gregorian(jy, jm, jd):
+    """تبدیل دقیق تاریخ شمسی به میلادی با پایتون خالص"""
+    jy += 1595
+    days = (
+        -355668
+        + (365 * jy)
+        + ((jy // 33) * 8)
+        + (((jy % 33) + 3) // 4)
+        + jd
+        + (((jm - 1) * 31) if (jm < 7) else (((jm - 7) * 30) + 186))
+    )
+    gy = 400 * (days // 146097)
+    days %= 146097
+    if days > 36524:
+        days -= 1
+        gy += 100 * (days // 36524)
+        days %= 36524
+        if days >= 365:
+            days += 1
+    gy += 4 * (days // 1461)
+    days %= 1461
+    if days > 365:
+        gy += (days - 1) // 365
+        days = (days - 1) % 365
+    gd = days + 1
+    sal_a = [
+        0, 31,
+        29 if ((gy % 4 == 0 and gy % 100 != 0) or (gy % 400 == 0)) else 28,
+        31, 30, 31, 30, 31, 31, 30, 31, 30, 31,
+    ]
+    gm = 0
+    while gm < 13 and gd > sal_a[gm]:
+        gd -= sal_a[gm]
+        gm += 1
+    return gy, gm, gd
+
+
+def get_today_jalali_info():
+    """دریافت اطلاعات دقیق تاریخ شمسی و میلادی امروز به وقت رسمی ایران"""
+    now_iran = datetime.now(IRAN_TZ)
+    jy, jm, jd = gregorian_to_jalali(now_iran.year, now_iran.month, now_iran.day)
+    weekday_fa = JALALI_WEEKDAY_NAMES[now_iran.weekday()]
+    month_fa = JALALI_MONTH_NAMES[jm - 1]
+    return {
+        "now_iran": now_iran,
+        "today_date": now_iran.date(),
+        "jy": jy,
+        "jm": jm,
+        "jd": jd,
+        "month_fa": month_fa,
+        "weekday_fa": weekday_fa,
+        "jalali_str": f"{weekday_fa} {jd} {month_fa} {jy}",
+        "jalali_numeric": f"{jy}/{jm:02d}/{jd:02d}",
+        "gregorian_str": now_iran.strftime("%Y-%m-%d"),
+    }
+
+
+def format_jalali_date(dt_obj):
+    """تبدیل یک شیء datetime به رشته خوانای شمسی به وقت ایران"""
+    if not dt_obj:
+        return "نامشخص"
+    iran_dt = dt_obj.astimezone(IRAN_TZ) if dt_obj.tzinfo else dt_obj.replace(tzinfo=IRAN_TZ)
+    jy, jm, jd = gregorian_to_jalali(iran_dt.year, iran_dt.month, iran_dt.day)
+    return f"{jd} {JALALI_MONTH_NAMES[jm - 1]} {jy}"
+
+
+def is_news_outdated(pub_dt, has_time=True, max_age_days=None):
+    """بررسی دقیق منقضی/قدیمی بودن تاریخ انتشار خبر نسبت به تاریخ امروز ایران"""
+    if not pub_dt:
+        return False, ""
+
+    if max_age_days is None:
+        max_age_days = MAX_NEWS_AGE_DAYS
+
+    now_iran = datetime.now(IRAN_TZ)
+    today_iran = now_iran.date()
+    pub_iran = pub_dt.astimezone(IRAN_TZ) if pub_dt.tzinfo else pub_dt.replace(tzinfo=IRAN_TZ)
+    pub_date = pub_iran.date()
+    pub_jalali_str = format_jalali_date(pub_iran)
+
+    day_diff = (today_iran - pub_date).days
+    if day_diff <= 0:
+        return False, pub_jalali_str
+
+    if max_age_days == 0:
+        if has_time and day_diff == 1:
+            age_seconds = (now_iran - pub_iran).total_seconds()
+            if 0 <= age_seconds <= (MIDNIGHT_GRACE_MINUTES * 60):
+                return False, pub_jalali_str
+        return True, f"تاریخ انتشار قبل از امروز ({pub_jalali_str})"
+
+    if day_diff > max_age_days:
+        return True, f"تاریخ انتشار قدیمی ({pub_jalali_str} - {day_diff} روز پیش)"
+
+    return False, pub_jalali_str
+
+
+def _to_latin_digits(text):
+    if not text:
+        return ""
+    trans = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+    return text.translate(trans)
+
+
+def _parse_iso_or_rfc_datetime(raw_str):
+    if not raw_str:
+        return None, False
+    cleaned = _to_latin_digits(raw_str.strip())
+
+    m = re.search(
+        r"(20\d{2})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s](\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?)?",
+        cleaned,
+    )
+    if m:
+        try:
+            gy, gm, gd = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            if 1 <= gm <= 12 and 1 <= gd <= 31:
+                if m.group(4) is not None:
+                    hh, mm = int(m.group(4)), int(m.group(5))
+                    ss = int(m.group(6) or 0)
+                    tz_part = m.group(7)
+                    tz_obj = IRAN_TZ
+                    if tz_part == "Z":
+                        tz_obj = timezone.utc
+                    elif tz_part:
+                        tz_clean = tz_part.replace(":", "")
+                        sign = 1 if tz_clean[0] == "+" else -1
+                        tzh = int(tz_clean[1:3])
+                        tzm = int(tz_clean[3:5])
+                        tz_obj = timezone(timedelta(minutes=sign * (tzh * 60 + tzm)))
+                    dt_val = datetime(gy, gm, gd, hh, mm, ss, tzinfo=tz_obj).astimezone(IRAN_TZ)
+                    return dt_val, True
+                else:
+                    return datetime(gy, gm, gd, 12, 0, 0, tzinfo=tz_obj if 'tz_obj' in locals() else IRAN_TZ), False
+        except Exception:
+            pass
+
+    try:
+        dt_rfc = parsedate_to_datetime(cleaned)
+        if dt_rfc:
+            if dt_rfc.tzinfo is None:
+                dt_rfc = dt_rfc.replace(tzinfo=IRAN_TZ)
+            return dt_rfc.astimezone(IRAN_TZ), True
+    except Exception:
+        pass
+
+    return None, False
+
+
+def _parse_persian_date_from_text(text):
+    if not text:
+        return None, False
+    cleaned = _to_latin_digits(text).replace("ي", "ی").replace("ك", "ک").replace("\u200c", " ")
+
+    m_num = re.search(r"(13\d{2}|14\d{2})[/\-](\d{1,2})[/\-](\d{1,2})", cleaned)
+    if m_num:
+        try:
+            jy, jm, jd = int(m_num.group(1)), int(m_num.group(2)), int(m_num.group(3))
+            if 1 <= jm <= 12 and 1 <= jd <= 31:
+                gy, gm, gd = jalali_to_gregorian(jy, jm, jd)
+                return datetime(gy, gm, gd, 12, 0, 0, tzinfo=IRAN_TZ), False
+        except Exception:
+            pass
+
+    m_txt = re.search(
+        r"(\d{1,2})\s+(فروردین|اردیبهشت|اردی بهشت|خرداد|تیر|مرداد|شهریور|مهر|آبان|ابان|آذر|اذر|دی|بهمن|اسفند)\s+(13\d{2}|14\d{2})",
+        cleaned,
+    )
+    if m_txt:
+        try:
+            jd = int(m_txt.group(1))
+            jm = PERSIAN_MONTH_MAP.get(m_txt.group(2))
+            jy = int(m_txt.group(3))
+            if jm and 1 <= jd <= 31:
+                gy, gm, gd = jalali_to_gregorian(jy, jm, jd)
+                return datetime(gy, gm, gd, 12, 0, 0, tzinfo=IRAN_TZ), False
+        except Exception:
+            pass
+
+    return None, False
+
+
+def _extract_date_from_url(url):
+    if not url:
+        return None, False
+    path = urlparse(url).path
+
+    m_g = re.search(r"/(20\d{2})/(\d{1,2})/(\d{1,2})(?:/|$)", path)
+    if m_g:
+        try:
+            gy, gm, gd = int(m_g.group(1)), int(m_g.group(2)), int(m_g.group(3))
+            if 1 <= gm <= 12 and 1 <= gd <= 31:
+                return datetime(gy, gm, gd, 12, 0, 0, tzinfo=IRAN_TZ), False
+        except Exception:
+            pass
+
+    m_j = re.search(r"/(13\d{2}|14\d{2})/(\d{1,2})/(\d{1,2})(?:/|$)", path)
+    if m_j:
+        try:
+            jy, jm, jd = int(m_j.group(1)), int(m_j.group(2)), int(m_j.group(3))
+            if 1 <= jm <= 12 and 1 <= jd <= 31:
+                gy, gm, gd = jalali_to_gregorian(jy, jm, jd)
+                return datetime(gy, gm, gd, 12, 0, 0, tzinfo=IRAN_TZ), False
+        except Exception:
+            pass
+
+    return None, False
+
+
+def _extract_rss_entry_datetime(item):
+    for attr in ("published_parsed", "updated_parsed", "created_parsed"):
+        parsed_struct = getattr(item, attr, None)
+        if parsed_struct:
+            try:
+                ts = calendar.timegm(parsed_struct)
+                return datetime.fromtimestamp(ts, tz=timezone.utc).astimezone(IRAN_TZ), True
+            except Exception:
+                continue
+
+    for attr in ("published", "updated", "pubDate", "dc_date"):
+        raw_val = getattr(item, attr, None)
+        if raw_val:
+            dt_val, has_t = _parse_iso_or_rfc_datetime(str(raw_val))
+            if dt_val:
+                return dt_val, has_t
+            dt_val, has_t = _parse_persian_date_from_text(str(raw_val))
+            if dt_val:
+                return dt_val, has_t
+
+    return None, False
+
+
+def _extract_publish_date_from_soup(soup, url=""):
+    meta_selectors = [
+        ("meta", {"property": "article:published_time"}),
+        ("meta", {"property": "og:published_time"}),
+        ("meta", {"name": "pubdate"}),
+        ("meta", {"name": "publishdate"}),
+        ("meta", {"name": "publish-date"}),
+        ("meta", {"name": "dc.date"}),
+        ("meta", {"name": "dc.date.issued"}),
+        ("meta", {"name": "parsely-pub-date"}),
+        ("meta", {"itemprop": "datePublished"}),
+        ("meta", {"itemprop": "dateCreated"}),
+    ]
+    for tag_name, attrs in meta_selectors:
+        tag = soup.find(tag_name, attrs=attrs)
+        if tag and tag.get("content"):
+            dt_val, has_t = _parse_iso_or_rfc_datetime(tag.get("content"))
+            if dt_val:
+                return dt_val, has_t
+            dt_val, has_t = _parse_persian_date_from_text(tag.get("content"))
+            if dt_val:
+                return dt_val, has_t
+
+    for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
+        raw_json = script.string or script.get_text() or ""
+        m_dp = re.search(r'"datePublished"\s*:\s*"([^"]+)"', raw_json)
+        if m_dp:
+            dt_val, has_t = _parse_iso_or_rfc_datetime(m_dp.group(1))
+            if dt_val:
+                return dt_val, has_t
+            dt_val, has_t = _parse_persian_date_from_text(m_dp.group(1))
+            if dt_val:
+                return dt_val, has_t
+
+    article_scope = (
+        soup.select_one("article, main, .single, .post, .news-detail, .entry-header, .news-header")
+        or soup
+    )
+    for time_tag in article_scope.find_all("time"):
+        if time_tag.find_parent(["nav", "footer"]):
+            continue
+        dt_attr = time_tag.get("datetime") or time_tag.get("content") or ""
+        if dt_attr:
+            dt_val, has_t = _parse_iso_or_rfc_datetime(dt_attr)
+            if dt_val:
+                return dt_val, has_t
+        txt = time_tag.get_text(" ", strip=True)
+        dt_val, has_t = _parse_persian_date_from_text(txt)
+        if dt_val:
+            return dt_val, has_t
+        dt_val, has_t = _parse_iso_or_rfc_datetime(txt)
+        if dt_val:
+            return dt_val, has_t
+
+    dt_url, has_t_url = _extract_date_from_url(url)
+    if dt_url:
+        return dt_url, has_t_url
+
+    date_candidates = article_scope.select(
+        ".post-date, .entry-date, .news-date, .published, .publish-date, .item-date, .date-time, .tarikh"
+    )
+    for el in date_candidates:
+        if el.find_parent(["nav", "footer", "aside"]):
+            continue
+        txt = el.get_text(" ", strip=True)
+        dt_val, has_t = _parse_persian_date_from_text(txt)
+        if dt_val:
+            return dt_val, has_t
+        dt_val, has_t = _parse_iso_or_rfc_datetime(txt)
+        if dt_val:
+            return dt_val, has_t
+
+    return None, False
+
+
+def safe_http_get(url, timeout=15, extra_headers=None):
+    """دریافت ایمن صفحه یا تصویر با مدیریت خودکار خطای گواهی SSL در برخی سایت‌های دانشگاهی"""
+    try:
+        return HTTP_SESSION.get(url, timeout=timeout, headers=extra_headers)
+    except requests.exceptions.SSLError:
+        return HTTP_SESSION.get(url, timeout=timeout, headers=extra_headers, verify=False)
+
+
+def canonicalize_url(url):
+    """استانداردسازی لینک (حذف پارامترهای ردیابی و اسلش اضافه)"""
+    if not url:
+        return ""
+    try:
+        parsed = urlparse(url.strip())
+        query_items = [
+            (k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+            if not k.lower().startswith(("utm_", "fbclid", "gclid"))
+        ]
+        clean_path = parsed.path.rstrip("/")
+        return urlunparse((
+            parsed.scheme.lower(),
+            parsed.netloc.lower(),
+            clean_path,
+            "",
+            urlencode(query_items),
+            "",
+        ))
+    except Exception:
+        return url.strip().split("#")[0].rstrip("/")
+
+
+def normalize_persian(text):
+    """یکسان‌سازی حروف عربی/فارسی، نیم‌فاصله و اعداد برای مقایسه دقیق متون"""
+    if not text:
+        return ""
+    replacements = {
+        "ي": "ی",
+        "ك": "ک",
+        "ة": "ه",
+        "أ": "ا",
+        "إ": "ا",
+        "آ": "ا",
+        "\u200c": " ",
+        "۰": "0", "۱": "1", "۲": "2", "۳": "3", "۴": "4",
+        "۵": "5", "۶": "6", "۷": "7", "۸": "8", "۹": "9",
+        "٠": "0", "١": "1", "٢": "2", "٣": "3", "٤": "4",
+        "٥": "5", "٦": "6", "٧": "7", "٨": "8", "٩": "9",
+    }
+    for src, dst in replacements.items():
+        text = text.replace(src, dst)
+    text = re.sub(r"[^\w\s]", " ", text)
+    text = re.sub(r"\s+", " ", text).strip().lower()
+    return text
+
+
+def clean_html_text(raw_html):
+    """حذف کدهای اضافه HTML و مرتب‌سازی فاصله‌ها"""
+    if not raw_html:
+        return ""
+    soup = BeautifulSoup(raw_html, "html.parser")
+    text = soup.get_text(separator=" ", strip=True)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def extract_web_entries_from_soup(soup, web_url, base_domain, source_type):
+    """استخراج دومرحله‌ای لینک‌های واقعی آگهی و اطلاعیه‌های دانشگاهی از بدنه اصلی صفحه"""
+    for tag in soup(["script", "style", "nav", "header", "footer", "aside"]):
+        tag.decompose()
+
+    for widget in soup.select(".sidebar, #sidebar, .widget, .widgets, .related-posts, .side-bar"):
+        widget.decompose()
+
+    clean_web_url = canonicalize_url(web_url)
+    min_len = 10 if source_type in ("hamedan_recruitment", "university", "university_hamedan") else 18
+    general_job_markers = ("استخدام", "دعوت به همکاری", "همکاری", "آزمون", "فراخوان", "جذب")
+
+    entries = []
+    seen_urls = set()
+
+    def collect_from_tags(tag_list):
+        for a_tag in tag_list:
+            raw_href = (a_tag.get("href") or "").strip()
+            if not raw_href or raw_href.startswith(("#", "javascript:", "mailto:", "tel:")):
+                continue
+
+            href = urljoin(base_domain, raw_href).split("#")[0]
+            clean_href = canonicalize_url(href)
+
+            if (
+                not href.startswith(base_domain)
+                or clean_href == canonicalize_url(base_domain)
+                or clean_href == clean_web_url
+                or clean_href in seen_urls
+            ):
+                continue
+
+            lower_href = href.lower()
+            if any(frag in lower_href for frag in config.EXCLUDED_URL_FRAGMENTS):
+                continue
+
+            txt = re.sub(r"\s+", " ", a_tag.get_text(" ", strip=True)).strip()
+            norm_txt = normalize_persian(txt)
+
+            if len(txt) < min_len or len(txt) > 190 or norm_txt in config.GENERIC_NAV_TITLES:
+                continue
+
+            if norm_txt.startswith(("استخدام استان", "استخدام های ", "اگهی های ", "صفحه ", "مشاهده ")):
+                continue
+
+            pub_dt, has_time = _extract_date_from_url(href)
+
+            if source_type == "hamedan_recruitment":
+                has_job_id = bool(re.search(r"/\d{4,}", href))
+                has_marker = any(m in txt for m in config.HAMEDAN_JOB_MARKERS)
+                in_article_header = bool(a_tag.find_parent(["article", "h2", "h3", "h4"]))
+                if has_marker or has_job_id or in_article_header:
+                    seen_urls.add(clean_href)
+                    entries.append({
+                        "title": txt, "summary": txt, "link": href,
+                        "published_at": pub_dt, "has_time": has_time,
+                    })
+
+            elif source_type in ("university", "university_hamedan"):
+                has_uni_marker = any(m in txt for m in config.UNIVERSITY_WEB_MARKERS)
+                in_news_block = bool(a_tag.find_parent(["article", "h1", "h2", "h3", "h4", "li"]))
+                if has_uni_marker or (in_news_block and len(txt) >= 18):
+                    seen_urls.add(clean_href)
+                    entries.append({
+                        "title": txt, "summary": txt, "link": href,
+                        "published_at": pub_dt, "has_time": has_time,
+                    })
+
+            else:
+                if any(m in txt for m in general_job_markers):
+                    seen_urls.add(clean_href)
+                    entries.append({
+                        "title": txt, "summary": txt, "link": href,
+                        "published_at": pub_dt, "has_time": has_time,
+                    })
+
+            if len(entries) >= 22:
+                break
+
+    priority_tags = soup.select(
+        "article a[href], main a[href], h1 a[href], h2 a[href], h3 a[href], h4 a[href], "
+        ".entry-title a[href], .post-title a[href], .news-title a[href]"
+    )
+    collect_from_tags(priority_tags)
+
+    if len(entries) < 3:
+        collect_from_tags(soup.find_all("a", href=True))
+
+    return entries
+
+
+def fetch_entries_from_source(source):
+    """دریافت اخبار از فیدهای RSS یا اسکرپر دومرحله‌ای صفحات وب"""
+    entries = []
+    source_type = source.get("type", "rss")
+    last_status = None
+
+    for feed_url in source.get("urls", []):
+        try:
+            resp = safe_http_get(feed_url, timeout=15)
+            last_status = resp.status_code
+            if resp.status_code == 200:
+                parsed = feedparser.parse(resp.content)
+                for item in parsed.entries or []:
+                    title = clean_html_text(getattr(item, "title", ""))
+                    summary = clean_html_text(
+                        getattr(item, "summary", "") or getattr(item, "description", "")
+                    )
+                    link = getattr(item, "link", "").strip().split("#")[0]
+                    if title and link:
+                        pub_dt, has_time = _extract_rss_entry_datetime(item)
+                        if not pub_dt:
+                            pub_dt, has_time = _extract_date_from_url(link)
+                        entries.append({
+                            "title": title,
+                            "summary": summary,
+                            "link": link,
+                            "published_at": pub_dt,
+                            "has_time": has_time,
+                        })
+                if entries:
+                    return entries, f"RSS ({len(entries)} مورد)"
+        except Exception as e:
+            last_status = str(e)[:60]
+            continue
+
+    for web_url in source.get("fallback_webs", []):
+        try:
+            resp = safe_http_get(web_url, timeout=15)
+            last_status = resp.status_code
+            if resp.status_code != 200:
+                continue
+
+            parsed_url = urlparse(web_url)
+            base_domain = f"{parsed_url.scheme}://{parsed_url.netloc}"
+            soup = BeautifulSoup(resp.content, "html.parser")
+            entries = extract_web_entries_from_soup(soup, web_url, base_domain, source_type)
+
+            if entries:
+                return entries, f"اسکرپ وب ({len(entries)} مورد)"
+        except Exception as e:
+            last_status = str(e)[:60]
+            continue
+
+    return entries, f"عدم دریافت (وضعیت: {last_status})"
+
+
+def _extract_table_lines(content_root):
+    """استخراج سطرهای جداول متنی HTML"""
+    table_lines = []
+    for table in content_root.find_all("table"):
+        for tr in table.find_all("tr"):
+            cells = [
+                re.sub(r"\s+", " ", cell.get_text(" ", strip=True)).strip()
+                for cell in tr.find_all(["th", "td"])
+            ]
+            cells = [c for c in cells if c]
+            if len(cells) >= 2:
+                row_str = " | ".join(cells)
+                if 8 <= len(row_str) <= 450:
+                    table_lines.append(row_str)
+    return list(dict.fromkeys(table_lines))
+
+
+def _pick_best_src_from_img(img_tag, page_url):
+    parent_a = img_tag.find_parent("a", href=True)
+    if parent_a:
+        href = (parent_a.get("href") or "").strip()
+        if re.search(r"\.(jpg|jpeg|png|webp)(\?.*)?$", href, re.IGNORECASE):
+            return urljoin(page_url, href).split("#")[0]
+
+    for attr in ("data-lazy-src", "data-src", "data-original", "data-full-url"):
+        val = (img_tag.get(attr) or "").strip()
+        if val and not val.startswith("data:image/"):
+            return urljoin(page_url, val).split("#")[0]
+
+    srcset = (img_tag.get("srcset") or img_tag.get("data-srcset") or "").strip()
+    if srcset:
+        candidates = []
+        for part in srcset.split(","):
+            tokens = part.strip().split()
+            if tokens and not tokens[0].startswith("data:image/"):
+                w_num = 0
+                if len(tokens) > 1 and tokens[1].endswith("w"):
+                    try:
+                        w_num = int(tokens[1][:-1])
+                    except ValueError:
+                        w_num = 0
+                candidates.append((w_num, tokens[0]))
+        if candidates:
+            candidates.sort(key=lambda x: x[0], reverse=True)
+            return urljoin(page_url, candidates[0][1]).split("#")[0]
+
+    src = (img_tag.get("src") or "").strip()
+    if src and not src.startswith("data:image/"):
+        return urljoin(page_url, src).split("#")[0]
+
+    return ""
+
+
+def _extract_candidate_image_urls(content_root, page_url):
+    scored_urls = []
+    seen = set()
+
+    for idx, img in enumerate(content_root.find_all("img")):
+        full_url = _pick_best_src_from_img(img, page_url)
+        if not full_url or not full_url.startswith(("http://", "https://")):
+            continue
+
+        canon = canonicalize_url(full_url)
+        if canon in seen:
+            continue
+
+        lower_url = full_url.lower()
+        if lower_url.endswith((".svg", ".gif")) or ".svg?" in lower_url or ".gif?" in lower_url:
+            continue
+
+        if any(bad in lower_url for bad in config.EXCLUDED_IMAGE_URL_WORDS):
+            continue
+
+        alt_text = normalize_persian(f"{img.get('alt', '')} {img.get('title', '')} {full_url}")
+        is_preferred = any(
+            normalize_persian(w) in alt_text for w in config.PREFERRED_IMAGE_URL_WORDS
+        )
+        priority = 0 if is_preferred else 1
+        seen.add(canon)
+        scored_urls.append((priority, idx, full_url))
+
+    scored_urls.sort(key=lambda item: (item[0], item[1]))
+    max_to_return = max(config.MAX_CANDIDATE_IMAGES * 2, 6)
+    return [item[2] for item in scored_urls[:max_to_return]]
+
+
+def fetch_article_details(url, fallback_summary):
+    """باز کردن صفحه اصلی خبر و استخراج کامل تمام بندها، زیرتیترها، اعداد کوتاه و جداول"""
+    if not url:
+        return {"text": fallback_summary, "image_urls": [], "published_at": None, "has_time": False}
+    try:
+        response = safe_http_get(url, timeout=15)
+        if response.status_code != 200:
+            return {"text": fallback_summary, "image_urls": [], "published_at": None, "has_time": False}
+
+        soup = BeautifulSoup(response.content, "html.parser")
+        pub_dt, has_time = _extract_publish_date_from_soup(soup, url=url)
+
+        for tag in soup(["script", "style", "nav", "header", "footer", "aside"]):
+            tag.decompose()
+
+        for widget in soup.select(
+            ".sidebar, #sidebar, .widget, .widgets, .related-posts, .related-news, "
+            ".more-news, .box-related, .also-read, .tags, .post-tags, .side-bar, .related, .comments"
+        ):
+            widget.decompose()
+
+        content_root = (
+            soup.select_one(
+                ".news-text, .news-body, .article-body, .entry-content, .post-content, "
+                ".single-content, .item-text, article, main"
+            )
+            or soup
+        )
+
+        # استخراج تمام بندها، بولت‌ها و زیرتیترهای داخلی (شامل خطوط کوتاه عددی مانند «سقف وام: ۴.۵ میلیارد»)
+        paragraphs = []
+        for el in content_root.find_all(["p", "li", "h2", "h3", "h4", "blockquote"]):
+            txt = re.sub(r"\s+", " ", el.get_text(" ", strip=True)).strip()
+            if (
+                len(txt) >= 12
+                and "کلیه حقوق" not in txt
+                and "بازنشر" not in txt
+                and "انتهای پیام" not in txt
+                and not txt.startswith(("بیشتر بخوانید", "مطالب مرتبط", "همچنان بخوانید", "برچسب"))
+            ):
+                paragraphs.append(txt)
+
+        # پشتیبان برای سایت‌هایی که متن اصلی خبر را داخل تگ‌های div یا مستقیم در بدنه می‌گذارند
+        if len(" ".join(paragraphs)) < 160:
+            raw_body_lines = [
+                re.sub(r"\s+", " ", ln).strip()
+                for ln in content_root.get_text(separator="\n").splitlines()
+            ]
+            for ln in raw_body_lines:
+                if (
+                    len(ln) >= 14
+                    and "کلیه حقوق" not in ln
+                    and "بازنشر" not in ln
+                    and "انتهای پیام" not in ln
+                    and not ln.startswith(("بیشتر بخوانید", "مطالب مرتبط", "همچنان بخوانید", "برچسب", "اشتراک"))
+                ):
+                    paragraphs.append(ln)
+
+        table_lines = _extract_table_lines(content_root)
+        unique_paragraphs = list(dict.fromkeys(paragraphs))
+
+        combined_blocks = []
+        if unique_paragraphs:
+            combined_blocks.append("\n".join(unique_paragraphs))
+        if table_lines:
+            combined_blocks.append("جدول جزئیات و ارقام بخشنامه:\n" + "\n".join(table_lines[:40]))
+
+        full_text = "\n\n".join(combined_blocks).strip()
+        if len(full_text) <= len(fallback_summary):
+            full_text = fallback_summary
+        else:
+            full_text = full_text[:3600]
+
+        image_urls = _extract_candidate_image_urls(content_root, url)
+        return {
+            "text": full_text,
+            "image_urls": image_urls,
+            "published_at": pub_dt,
+            "has_time": has_time,
+        }
+    except Exception:
+        return {"text": fallback_summary, "image_urls": [], "published_at": None, "has_time": False}
