@@ -215,7 +215,7 @@ def _parse_iso_or_rfc_datetime(raw_str):
                     dt_val = datetime(gy, gm, gd, hh, mm, ss, tzinfo=tz_obj).astimezone(IRAN_TZ)
                     return dt_val, True
                 else:
-                    return datetime(gy, gm, gd, 12, 0, 0, tzinfo=tz_obj if 'tz_obj' in locals() else IRAN_TZ), False
+                    return datetime(gy, gm, gd, 12, 0, 0, tzinfo=IRAN_TZ), False
         except Exception:
             pass
 
@@ -617,35 +617,65 @@ def _extract_table_lines(content_root):
     return list(dict.fromkeys(table_lines))
 
 
+def _pick_largest_from_srcset(srcset_str, page_url):
+    if not srcset_str:
+        return ""
+    candidates = []
+    for part in srcset_str.split(","):
+        tokens = part.strip().split()
+        if tokens and not tokens[0].startswith("data:image/"):
+            w_num = 0
+            if len(tokens) > 1 and tokens[1].endswith("w"):
+                try:
+                    w_num = int(tokens[1][:-1])
+                except ValueError:
+                    w_num = 0
+            candidates.append((w_num, tokens[0]))
+    if candidates:
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        return urljoin(page_url, candidates[0][1]).split("#")[0]
+    return ""
+
+
 def _pick_best_src_from_img(img_tag, page_url):
+    # ۱. اگر تصویر داخل لینک مستقیم به نسخه باکیفیت‌تر است (بسیار رایج در بخشنامه‌های خودرویی و دانشگاهی)
     parent_a = img_tag.find_parent("a", href=True)
     if parent_a:
         href = (parent_a.get("href") or "").strip()
         if re.search(r"\.(jpg|jpeg|png|webp)(\?.*)?$", href, re.IGNORECASE):
             return urljoin(page_url, href).split("#")[0]
 
-    for attr in ("data-lazy-src", "data-src", "data-original", "data-full-url"):
+    # ۲. بررسی تگ والد <picture> و <source> با اولویت نسخه باکیفیت
+    parent_pic = img_tag.find_parent("picture")
+    if parent_pic:
+        best_pic_url = ""
+        for source_tag in parent_pic.find_all("source"):
+            s_url = _pick_largest_from_srcset(
+                (source_tag.get("srcset") or source_tag.get("data-srcset") or "").strip(),
+                page_url,
+            )
+            if s_url:
+                best_pic_url = s_url
+                if re.search(r"\.(jpg|jpeg|png)(\?.*)?$", s_url, re.IGNORECASE):
+                    return s_url
+        if best_pic_url:
+            return best_pic_url
+
+    # ۳. بررسی ویژگی‌های Lazy-Load
+    for attr in ("data-lazy-src", "data-src", "data-original", "data-full-url", "data-large-file"):
         val = (img_tag.get(attr) or "").strip()
         if val and not val.startswith("data:image/"):
             return urljoin(page_url, val).split("#")[0]
 
-    srcset = (img_tag.get("srcset") or img_tag.get("data-srcset") or "").strip()
-    if srcset:
-        candidates = []
-        for part in srcset.split(","):
-            tokens = part.strip().split()
-            if tokens and not tokens[0].startswith("data:image/"):
-                w_num = 0
-                if len(tokens) > 1 and tokens[1].endswith("w"):
-                    try:
-                        w_num = int(tokens[1][:-1])
-                    except ValueError:
-                        w_num = 0
-                candidates.append((w_num, tokens[0]))
-        if candidates:
-            candidates.sort(key=lambda x: x[0], reverse=True)
-            return urljoin(page_url, candidates[0][1]).split("#")[0]
+    # ۴. بررسی srcset خود تگ img
+    srcset_url = _pick_largest_from_srcset(
+        (img_tag.get("srcset") or img_tag.get("data-srcset") or "").strip(),
+        page_url,
+    )
+    if srcset_url:
+        return srcset_url
 
+    # ۵. ویژگی src استاندارد
     src = (img_tag.get("src") or "").strip()
     if src and not src.startswith("data:image/"):
         return urljoin(page_url, src).split("#")[0]
@@ -653,41 +683,87 @@ def _pick_best_src_from_img(img_tag, page_url):
     return ""
 
 
-def _extract_candidate_image_urls(content_root, page_url):
+def _is_explicitly_tiny_img_tag(img_tag):
+    """حذف سریع آیکون‌های خیلی کوچک پیش از دانلود"""
+    for attr in ("width", "height"):
+        raw = str(img_tag.get(attr) or "").strip().lower().replace("px", "")
+        if raw.isdigit() and 0 < int(raw) < 120:
+            return True
+    return False
+
+
+def _extract_candidate_image_urls(roots, page_url):
+    """استخراج جامع تصاویر کاندید از بدنه متن، کادر اصلی مقاله، تگ‌های picture و لینک‌های مستقیم تصویر"""
+    if not isinstance(roots, (list, tuple)):
+        roots = [roots]
+
     scored_urls = []
     seen = set()
+    order_idx = 0
 
-    for idx, img in enumerate(content_root.find_all("img")):
-        full_url = _pick_best_src_from_img(img, page_url)
+    def _register_candidate(full_url, context_text, is_in_primary_body):
+        nonlocal order_idx
         if not full_url or not full_url.startswith(("http://", "https://")):
-            continue
+            return
 
         canon = canonicalize_url(full_url)
         if canon in seen:
-            continue
+            return
 
         lower_url = full_url.lower()
         if lower_url.endswith((".svg", ".gif")) or ".svg?" in lower_url or ".gif?" in lower_url:
-            continue
+            return
 
         if any(bad in lower_url for bad in config.EXCLUDED_IMAGE_URL_WORDS):
-            continue
+            return
 
-        alt_text = normalize_persian(f"{img.get('alt', '')} {img.get('title', '')} {full_url}")
+        alt_text = normalize_persian(f"{context_text} {full_url}")
         is_preferred = any(
             normalize_persian(w) in alt_text for w in config.PREFERRED_IMAGE_URL_WORDS
         )
-        priority = 0 if is_preferred else 1
+        # اولویت ۰: دارای کلیدواژه جدول/بخشنامه در بدنه | ۱: بدنه متن | ۲: دارای کلیدواژه در کادر مقاله | ۳: کادر مقاله
+        if is_preferred and is_in_primary_body:
+            priority = 0
+        elif is_preferred:
+            priority = 1
+        elif is_in_primary_body:
+            priority = 2
+        else:
+            priority = 3
+
         seen.add(canon)
-        scored_urls.append((priority, idx, full_url))
+        scored_urls.append((priority, order_idx, full_url))
+        order_idx += 1
+
+    for root_pos, root in enumerate(roots):
+        if root is None:
+            continue
+        is_primary = root_pos == 0
+
+        for img in root.find_all("img"):
+            if _is_explicitly_tiny_img_tag(img):
+                continue
+            full_url = _pick_best_src_from_img(img, page_url)
+            fig = img.find_parent("figure")
+            fig_caption = fig.get_text(" ", strip=True) if fig else ""
+            ctx = f"{img.get('alt', '')} {img.get('title', '')} {fig_caption}"
+            _register_candidate(full_url, ctx, is_primary)
+
+        # شکار لینک‌های مستقیم دانلود یا نمایش جدول/بخشنامه در بدنه خبر (بدون تگ img)
+        for a_tag in root.find_all("a", href=True):
+            href = (a_tag.get("href") or "").strip()
+            if re.search(r"\.(jpg|jpeg|png|webp)(\?.*)?$", href, re.IGNORECASE):
+                full_url = urljoin(page_url, href).split("#")[0]
+                ctx = f"{a_tag.get_text(' ', strip=True)} {a_tag.get('title', '')}"
+                _register_candidate(full_url, ctx, is_primary)
 
     scored_urls.sort(key=lambda item: (item[0], item[1]))
-    max_to_return = max(config.MAX_CANDIDATE_IMAGES * 2, 6)
+    max_to_return = max(config.MAX_CANDIDATE_IMAGES * 2, 8)
     return [item[2] for item in scored_urls[:max_to_return]]
 
 
 def fetch_article_details(url, fallback_summary):
-    """باز کردن صفحه اصلی خبر و استخراج کامل تمام بندها، زیرتیترها، اعداد کوتاه و جداول"""
+    """باز کردن صفحه اصلی خبر و استخراج کامل تمام بندها، زیرتیترها، جداول و تصاویر کاندید"""
     if not url:
         return {"text": fallback_summary, "image_urls": [], "published_at": None, "has_time": False}
     try:
@@ -703,7 +779,8 @@ def fetch_article_details(url, fallback_summary):
 
         for widget in soup.select(
             ".sidebar, #sidebar, .widget, .widgets, .related-posts, .related-news, "
-            ".more-news, .box-related, .also-read, .tags, .post-tags, .side-bar, .related, .comments"
+            ".more-news, .box-related, .also-read, .tags, .post-tags, .side-bar, .related, .comments, "
+            ".banner, .ads, .advert, .advertisement"
         ):
             widget.decompose()
 
@@ -715,7 +792,14 @@ def fetch_article_details(url, fallback_summary):
             or soup
         )
 
-        # استخراج تمام بندها، بولت‌ها و زیرتیترهای داخلی (شامل خطوط کوتاه عددی مانند «سقف وام: ۴.۵ میلیارد»)
+        # کادر گسترده‌تر مقاله برای پیدا کردن عکس‌های بخشنامه و اینفوگرافیک بیرون از .news-text
+        article_root = (
+            soup.select_one(
+                "article, .single-news, .news-detail, .news-page, .item-detail, .post, .single, main"
+            )
+            or content_root
+        )
+
         paragraphs = []
         for el in content_root.find_all(["p", "li", "h2", "h3", "h4", "blockquote"]):
             txt = re.sub(r"\s+", " ", el.get_text(" ", strip=True)).strip()
@@ -728,7 +812,6 @@ def fetch_article_details(url, fallback_summary):
             ):
                 paragraphs.append(txt)
 
-        # پشتیبان برای سایت‌هایی که متن اصلی خبر را داخل تگ‌های div یا مستقیم در بدنه می‌گذارند
         if len(" ".join(paragraphs)) < 160:
             raw_body_lines = [
                 re.sub(r"\s+", " ", ln).strip()
@@ -759,7 +842,11 @@ def fetch_article_details(url, fallback_summary):
         else:
             full_text = full_text[:3600]
 
-        image_urls = _extract_candidate_image_urls(content_root, url)
+        roots_for_images = [content_root]
+        if article_root is not content_root:
+            roots_for_images.append(article_root)
+        image_urls = _extract_candidate_image_urls(roots_for_images, url)
+
         return {
             "text": full_text,
             "image_urls": image_urls,

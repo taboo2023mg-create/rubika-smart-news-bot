@@ -7,8 +7,15 @@ from scraper import safe_http_get
 
 LAST_ALERTS = {}
 
-# سقف ایمن کاراکتر برای هر تک‌پیام متنی در API نسخه ۳ روبیکا (در نظر گرفتن بایت‌های UTF-8 فارسی و ایموجی)
+# سقف ایمن کاراکتر برای پیام متنی و کپشن یکپارچه زیر عکس در API نسخه ۳ روبیکا
 RUBIKA_SAFE_TEXT_CHARS = 2400
+RUBIKA_SAFE_CAPTION_CHARS = 1800
+
+# سقف نسبت ابعاد نامتقارن: مسدودسازی بنر افقی تبلیغاتی، آزادسازی بخشنامه و جدول عمودی بلند
+MAX_HORIZONTAL_BANNER_RATIO = 2.8
+MAX_VERTICAL_CIRCULAR_RATIO = 5.8
+
+VISION_MODELS = ["gpt-4o-mini", "gemini-2.5-flash"]
 
 
 def send_admin_alert(alert_key, message_text):
@@ -30,7 +37,7 @@ def send_admin_alert(alert_key, message_text):
 
 
 def split_long_message(text, max_chars=RUBIKA_SAFE_TEXT_CHARS):
-    """تقسیم هوشمند پیام‌های بسیار بلند (مثل لیست ۴۵ خودرویی) در مرز خطوط بدون بریدن وسط یک خودرو"""
+    """تقسیم هوشمند پیام‌های بسیار بلند (مثل لیست ۴۸ خودرویی) در مرز خطوط بدون بریدن وسط یک خودرو"""
     if not text or len(text) <= max_chars:
         return [text] if text else []
 
@@ -41,7 +48,6 @@ def split_long_message(text, max_chars=RUBIKA_SAFE_TEXT_CHARS):
 
     i = 0
     while i < len(lines):
-        # اگر خط با 🚘 شروع می‌شود، خط نام خودرو و خط قیمت زیرش را به‌عنوان یک واحد جدانشدنی نگه دار
         if lines[i].startswith("🚘") and i + 1 < len(lines) and lines[i + 1].startswith("🔹"):
             unit_lines = [lines[i], lines[i + 1]]
             i += 2
@@ -123,29 +129,36 @@ def get_image_dimensions_and_mime(img_bytes):
     return None, None, None, None
 
 
-def download_and_validate_image(img_url, referer_url=""):
-    """دانلود تصویر در حافظه رم و بررسی حجم، فرمت و نسبت ابعاد"""
+def _download_and_validate_image_with_reason(img_url, referer_url=""):
+    """دانلود تصویر در رم و اعتبارسنجی فنی با گزارش دلیل دقیق رد شدن"""
     try:
         extra_headers = {"Referer": referer_url} if referer_url else None
         resp = safe_http_get(img_url, timeout=18, extra_headers=extra_headers)
         if resp.status_code != 200:
-            return None
+            return None, f"خطای دانلود HTTP {resp.status_code}"
 
         img_bytes = resp.content
         byte_len = len(img_bytes)
-        if byte_len < config.MIN_IMAGE_BYTES or byte_len > config.MAX_IMAGE_BYTES:
-            return None
+        if byte_len < config.MIN_IMAGE_BYTES:
+            return None, f"حجم خیلی کم ({byte_len // 1024}KB)"
+        if byte_len > config.MAX_IMAGE_BYTES:
+            return None, f"حجم بیش از حد مجاز ({byte_len // (1024 * 1024)}MB)"
 
         width, height, mime, ext = get_image_dimensions_and_mime(img_bytes)
         if not width or not height:
-            return None
+            return None, "فرمت تصویری نامعتبر یا غیرپشتیبانی"
 
-        if width < config.MIN_IMAGE_WIDTH or height < config.MIN_IMAGE_HEIGHT:
-            return None
+        min_w = min(config.MIN_IMAGE_WIDTH, 360)
+        min_h = min(config.MIN_IMAGE_HEIGHT, 200)
+        if width < min_w or height < min_h:
+            return None, f"ابعاد کوچک ({width}x{height})"
 
-        aspect_ratio = max(width / height, height / width)
-        if aspect_ratio > config.MAX_IMAGE_ASPECT_RATIO:
-            return None
+        horizontal_ratio = width / height
+        vertical_ratio = height / width
+        if horizontal_ratio > MAX_HORIZONTAL_BANNER_RATIO:
+            return None, f"بنر افقی تبلیغاتی ({width}x{height})"
+        if vertical_ratio > MAX_VERTICAL_CIRCULAR_RATIO:
+            return None, f"نوار عمودی غیرمتعارف ({width}x{height})"
 
         return {
             "url": img_url,
@@ -154,13 +167,19 @@ def download_and_validate_image(img_url, referer_url=""):
             "ext": ext,
             "width": width,
             "height": height,
-        }
-    except Exception:
-        return None
+        }, ""
+    except Exception as e:
+        return None, f"خطای شبکه در دانلود ({str(e)[:45]})"
+
+
+def download_and_validate_image(img_url, referer_url=""):
+    """رابط استاندارد دانلود و اعتبارسنجی تصویر"""
+    img_info, _ = _download_and_validate_image_with_reason(img_url, referer_url=referer_url)
+    return img_info
 
 
 def is_circular_or_table_image(img_info):
-    """بررسی بینایی با gpt-4o-mini برای تشخیص بخشنامه/جدول قیمت از عکس تزئینی و تبلیغاتی"""
+    """بررسی بینایی دقیق با detail=auto برای تشخیص بخشنامه، جدول، تقویم و اینفوگرافیک مفید از عکس تزئینی"""
     if not config.USE_VISION_VERIFICATION or not config.GAPGPT_API_KEY:
         return True
 
@@ -171,45 +190,54 @@ def is_circular_or_table_image(img_info):
         "Authorization": f"Bearer {config.GAPGPT_API_KEY}",
         "Content-Type": "application/json",
     }
-    payload = {
-        "model": "gpt-4o-mini",
-        "messages": [
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "text",
-                        "text": (
-                            "این تصویر را بررسی کن. آیا این تصویر یک بخشنامه رسمی، جدول قیمت، "
-                            "جدول شرایط فروش خودرو، تقویم آموزشی/انتخاب واحد دانشگاه، جدول زمان‌بندی ثبت‌نام "
-                            "یا اطلاعیه حاوی اعداد و متن دقیق است؟ (وجود واترمارک یا لوگوی سایت خبری روی تصویر ایرادی ندارد). "
-                            "اگر فقط عکس نمای بیرونی ماشین، چهره افراد، ساختمان یا بنر تبلیغاتی بدون جدول اطلاعاتی است "
-                            "فقط کلمه NO بنویس؛ و اگر حاوی جدول یا متن بخشنامه اطلاعاتی است فقط کلمه YES بنویس."
-                        ),
-                    },
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": data_uri, "detail": "low"},
-                    },
-                ],
-            }
-        ],
-        "temperature": 0.0,
-        "max_tokens": 10,
-    }
 
-    try:
-        resp = requests.post(config.GAPGPT_URL, headers=headers, json=payload, timeout=40)
-        if resp.status_code == 200:
-            answer = resp.json()["choices"][0]["message"]["content"].strip().upper()
-            return answer.startswith("YES")
-    except Exception:
-        pass
+    vision_prompt = (
+        "این تصویر را با دقت بررسی کن. آیا این تصویر حاوی اطلاعات کاربردی و خواندنی برای مخاطب است؟ "
+        "موارد مجاز (پاسخ YES): بخشنامه رسمی، جدول قیمت، جدول شرایط فروش خودرو، تقویم آموزشی یا زمان‌بندی انتخاب واحد دانشگاه، "
+        "جدول مهلت ثبت‌نام یا واریز، اینفوگرافیک خبری/آموزشی، تصویر مراحل کار با سامانه، یا پوستر اطلاعیه رسمی که دارای متن، تاریخ، مبلغ یا شرایط مشخص است "
+        "(وجود لوگو یا واترمارک خبرگزاری روی تصویر بخشنامه ایرادی ندارد). "
+        "موارد غیرمجاز (پاسخ NO): عکس معمولی نمای بیرونی خودرو، چهره افراد یا مسئولین، عکس ساختمان/اسکناس/اداره بدون اطلاعات متنی مفید، "
+        "لوگو، یا بنر تبلیغاتی سایت خبری. "
+        "فقط و فقط یکی از دو کلمه YES یا NO را بنویس."
+    )
+
+    for model_name in VISION_MODELS:
+        payload = {
+            "model": model_name,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": vision_prompt},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": data_uri, "detail": "auto"},
+                        },
+                    ],
+                }
+            ],
+            "temperature": 0.0,
+            "max_tokens": 10,
+        }
+
+        try:
+            resp = requests.post(config.GAPGPT_URL, headers=headers, json=payload, timeout=45)
+            if resp.status_code == 200:
+                answer = (resp.json()["choices"][0]["message"]["content"] or "").strip().upper()
+                return answer.startswith("YES")
+            else:
+                print(
+                    f"      ⚠️ خطای Vision با مدل {model_name} (کد {resp.status_code} | فرمت {img_info['ext']}): "
+                    f"{resp.text[:140]}"
+                )
+        except Exception as e:
+            print(f"      ⚠️ خطای ارتباطی Vision با مدل {model_name}: {str(e)[:80]}")
+
     return False
 
 
 def collect_verified_circular_images(image_urls, page_url, post_text):
-    """انتخاب و تایید حداکثر MAX_IMAGES_PER_POST تصویر بخشنامه معتبر برای یک پست"""
+    """انتخاب و تایید حداکثر MAX_IMAGES_PER_POST تصویر مفید با گزارش شفاف برای هر کاندید"""
     if not config.ENABLE_CIRCULAR_IMAGES or not image_urls:
         return []
 
@@ -218,15 +246,26 @@ def collect_verified_circular_images(image_urls, page_url, post_text):
             return []
 
     verified = []
-    for img_url in image_urls[:config.MAX_CANDIDATE_IMAGES]:
-        img_info = download_and_validate_image(img_url, referer_url=page_url)
+    candidates = image_urls[:config.MAX_CANDIDATE_IMAGES]
+    for idx, img_url in enumerate(candidates, start=1):
+        img_info, reject_reason = _download_and_validate_image_with_reason(img_url, referer_url=page_url)
         if not img_info:
+            print(f"      • تصویر کاندید {idx}/{len(candidates)}: رد قبل از Vision ({reject_reason})")
             continue
 
         if is_circular_or_table_image(img_info):
+            print(
+                f"      • تصویر کاندید {idx}/{len(candidates)}: ✅ تایید توسط Vision "
+                f"({img_info['width']}x{img_info['height']} | {img_info['ext']})"
+            )
             verified.append(img_info)
             if len(verified) >= config.MAX_IMAGES_PER_POST:
                 break
+        else:
+            print(
+                f"      • تصویر کاندید {idx}/{len(candidates)}: رد توسط Vision (تزئینی/غیربخشنامه‌ای | "
+                f"{img_info['width']}x{img_info['height']} | {img_info['ext']})"
+            )
 
     return verified
 
@@ -240,26 +279,32 @@ def upload_image_to_rubika(img_info, index=1):
             timeout=20,
         )
         if r1.status_code != 200:
+            print(f"   ⚠️ خطا در requestSendFile روبیکا: کد {r1.status_code} | {r1.text[:140]}")
             return None
 
         data1 = r1.json()
         upload_url = (data1.get("data") or {}).get("upload_url") or data1.get("upload_url")
         if not upload_url:
+            print(f"   ⚠️ پاسخ requestSendFile فاقد upload_url بود: {str(data1)[:140]}")
             return None
 
         filename = f"circular_{index}.{img_info['ext']}"
         r2 = requests.post(
             upload_url,
             files={"file": (filename, img_info["bytes"], img_info["mime"])},
-            timeout=30,
+            timeout=35,
         )
         if r2.status_code != 200:
+            print(f"   ⚠️ خطا در آپلود فایل تصویر ({filename}) روی سرور روبیکا: کد {r2.status_code} | {r2.text[:140]}")
             return None
 
         data2 = r2.json()
         file_id = (data2.get("data") or {}).get("file_id") or data2.get("file_id")
+        if not file_id:
+            print(f"   ⚠️ پاسخ آپلود تصویر فاقد file_id بود: {str(data2)[:140]}")
         return file_id
-    except Exception:
+    except Exception as e:
+        print(f"   ⚠️ خطای شبکه‌ای در آپلود تصویر به روبیکا: {e}")
         return None
 
 
@@ -285,7 +330,7 @@ def _send_single_text_chunk(text_chunk):
 
 
 def send_text_to_rubika(text):
-    """ارسال پیام متنی به کانال روبیکا با تقسیم خودکار هوشمند برای پست‌های طولانی (مثل لیست شبانه خودرو)"""
+    """ارسال پیام متنی به کانال روبیکا با تقسیم خودکار هوشمند برای پست‌های طولانی"""
     chunks = split_long_message(text, max_chars=RUBIKA_SAFE_TEXT_CHARS)
     if not chunks:
         return False
@@ -311,13 +356,14 @@ def _send_file_id_to_rubika(file_id, caption_text=""):
         resp = requests.post(f"{config.RUBIKA_BASE_URL}/sendFile", json=payload, timeout=25)
         if resp.status_code == 200 and resp.json().get("status") == "OK":
             return True
-    except Exception:
-        pass
+        print(f"   ⚠️ خطا در sendFile روبیکا (طول کپشن: {len(caption_text)}): کد {resp.status_code} | {resp.text[:140]}")
+    except Exception as e:
+        print(f"   ⚠️ خطای شبکه‌ای در sendFile روبیکا: {e}")
     return False
 
 
 def send_post_to_rubika(text, verified_images=None):
-    """انتشار هوشمند پست (همراه با تصویر بخشنامه و مدیریت خودکار طول کپشن، یا متنی در صورت نبود تصویر)"""
+    """انتشار هوشمند پست همراه با تصویر تاییدشده (بدون از دست دادن تصویر در کپشن‌های بلند)"""
     if not verified_images:
         return send_text_to_rubika(text)
 
@@ -331,21 +377,22 @@ def send_post_to_rubika(text, verified_images=None):
         print("   ⚠️ آپلود تصویر انجام نشد؛ در حال ارسال پست به صورت متنی...")
         return send_text_to_rubika(text)
 
-    if len(text) <= min(config.RUBIKA_MAX_CAPTION_CHARS, RUBIKA_SAFE_TEXT_CHARS):
-        sent_first = _send_file_id_to_rubika(file_ids[0], caption_text=text)
-        if not sent_first:
-            return send_text_to_rubika(text)
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    short_caption = "\n".join(lines[:2]) if len(lines) >= 2 else (lines[0] if lines else "")
 
+    max_unified_caption = min(config.RUBIKA_MAX_CAPTION_CHARS, RUBIKA_SAFE_CAPTION_CHARS)
+    if len(text) <= max_unified_caption:
+        if _send_file_id_to_rubika(file_ids[0], caption_text=text):
+            for extra_fid in file_ids[1:]:
+                time.sleep(1.5)
+                _send_file_id_to_rubika(extra_fid, caption_text="📄 ادامه جدول / بخشنامه تکمیلی")
+            return True
+        print("   ℹ️ ارسال یکپارچه تصویر با کپشن کامل پذیرفته نشد؛ ارسال تصویر با کپشن کوتاه + متن کامل زیر آن...")
+
+    sent_img = _send_file_id_to_rubika(file_ids[0], caption_text=short_caption)
+    if sent_img:
         for extra_fid in file_ids[1:]:
             time.sleep(1.5)
             _send_file_id_to_rubika(extra_fid, caption_text="📄 ادامه جدول / بخشنامه تکمیلی")
-        return True
-
-    lines = [ln for ln in text.splitlines() if ln.strip()]
-    short_caption = "\n".join(lines[:2]) if len(lines) >= 2 else lines[0]
-    _send_file_id_to_rubika(file_ids[0], caption_text=short_caption)
-    for extra_fid in file_ids[1:]:
-        time.sleep(1.5)
-        _send_file_id_to_rubika(extra_fid, caption_text="📄 ادامه جدول / بخشنامه تکمیلی")
-    time.sleep(1)
+        time.sleep(1.2)
     return send_text_to_rubika(text)
