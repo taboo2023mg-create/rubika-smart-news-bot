@@ -71,6 +71,37 @@ DANGLING_PERSIAN_END_WORDS = {
     "روی", "زیر", "بین", "نزد", "پیش", "پس", "همچون", "مانند",
 }
 
+# عبارت‌هایی که نشان می‌دهند خبر فقط مربوط به یک یا چند استان خاص/منتخب است نه کل کشور
+MULTI_PROVINCE_RESTRICTION_CUES = (
+    "استان های منتخب", "استانهای منتخب", "استان های خاص", "استانهای خاص",
+    "برخی استان", "چند استان", "به صورت پایلوت", "بصورت پایلوت", "پایلوت در",
+    "ازمایشی در", "فقط در استان", "تنها در استان", "مختص استان",
+    "ویژه استان", "شامل استان های", "شامل استانهای", "در این استان ها", "در این استانها",
+    "استان های زیر", "استانهای زیر", "فهرست استان های", "لیست استان های",
+    "استان های شمالی", "استان های جنوبی", "استان های مرزی", "استان های غربی",
+    "استان های شرقی", "استان های هدف", "تعدادی از استان",
+)
+
+PROVINCE_COUNT_REGEX = re.compile(
+    r"\b(?:[2-9]|1[0-9]|2[0-5]|دو|سه|چهار|پنج|شش|هفت|هشت|نه|ده|یازده|دوازده|پانزده)\s+استان\b"
+)
+
+ALL_IRAN_ROLLOUT_MARKERS = (
+    "سراسر کشور", "کل کشور", "تمام استان", "کلیه استان",
+    "همه استان", "31 استان", "سی و یک استان", "سراسر ایران",
+)
+
+# عبارت‌های خنثی که به معنی محدودیت جغرافیایی خبر نیستند
+NEUTRAL_GEO_PHRASES = (
+    "خبرگزاری فارس",
+    "خلیج فارس",
+    "به وقت تهران",
+    "ساعت رسمی تهران",
+    "افق تهران",
+    "بازار تهران",
+    "بورس تهران",
+)
+
 UNAMBIGUOUS_MONTH_NUMS = {
     "فروردین": 1,
     "اردیبهشت": 2,
@@ -129,30 +160,22 @@ def clean_markdown_for_rubika(text):
     if not text:
         return ""
 
-    # حذف خطوط جداکننده تزیینی اضافی که خود مدل تولید کرده باشد (چون فوتر ما خودش خط جداکننده دارد)
     text = text.replace("**", "").replace("__", "")
     text = text.replace("```", "")
 
     cleaned_lines = []
     for raw_line in text.splitlines():
         line = raw_line.rstrip()
-
-        # حذف سرخط‌های مارک‌داون (مثل ### عنوان) بدون دست زدن به #هشتگ‌های کانال
         line = re.sub(r"^\s*#{1,6}\s+", "", line)
-
-        # تبدیل بولت‌های خام مارک‌داون (* متن یا - متن) به زیربولت تمیز و خوانا در روبیکا
         line = re.sub(r"^\s*[\*\-•]\s+", "▫️ ", line)
 
-        # حذف تگ‌های منبع در صورت وجود
         if re.match(r"^\s*(📰\s*)?منبع\s*[:：]", line.strip()):
             continue
 
-        # یکدست کردن فاصله‌های اضافی داخل هر خط (مثل «مراکز  نگهداری»)
         line = re.sub(r"[ \t]{2,}", " ", line).strip()
         cleaned_lines.append(line)
 
     result = "\n".join(cleaned_lines)
-    # جلوگیری از ایجاد بیش از یک خط خالی پیاپی
     result = re.sub(r"\n{3,}", "\n\n", result).strip()
     return result
 
@@ -171,11 +194,9 @@ def is_truncated_output(ai_output, finish_reason=""):
 
     last_line = non_empty_lines[-1]
 
-    # اگر خط آخر به علامت دونقطه، ویرگول، خط تیره یا پرانتز باز ختم شده باشد قطعاً ناتمام است
     if last_line.endswith((":", "：", "،", ",", "(", "«", "[", "-", "—", "/")):
         return True, f"پایان ناتمام با علامت «{last_line[-1]}»"
 
-    # بررسی آخرین کلمه خط آخر برای شکار تک‌حرف‌های بریده‌شده (مثل «ن» در «مراکز ن»)
     words = last_line.split()
     if words:
         last_word_clean = re.sub(r"^[^\w\u0600-\u06FF]+|[^\w\u0600-\u06FF]+$", "", words[-1])
@@ -208,6 +229,45 @@ def has_exact_phrase(padded_text, phrase):
     if not norm_phrase:
         return False
     return f" {norm_phrase} " in padded_text
+
+
+def _clean_text_for_geo_scan(text):
+    """نرمال‌سازی متن و حذف عبارت‌های خنثی (مثل «به وقت تهران»، «خبرگزاری فارس» و «خلیج فارس») پیش از تحلیل جغرافیایی"""
+    norm = normalize_persian(text)
+    for ph in NEUTRAL_GEO_PHRASES:
+        norm = norm.replace(normalize_persian(ph), " ")
+    norm = re.sub(r"\s+", " ", norm).strip()
+    return f" {norm} "
+
+
+def _find_other_provinces_in_padded(padded_text):
+    """یافتن فهرست یکتای استان‌ها و شهرهای غیر از همدان در متن پاک‌سازی‌شده"""
+    found = []
+    seen_canonical = set()
+
+    def _add_loc(loc_name):
+        canon = normalize_persian(loc_name)
+        if canon.startswith("استان "):
+            canon = canon[len("استان "):].strip()
+        if canon and canon not in seen_canonical:
+            seen_canonical.add(canon)
+            found.append(loc_name)
+
+    if has_exact_phrase(padded_text, "فارس"):
+        _add_loc("فارس")
+    for other_loc in config.OTHER_PROVINCES_AND_CITIES:
+        if has_exact_phrase(padded_text, other_loc):
+            _add_loc(other_loc)
+    return found
+
+
+def _has_multi_province_restriction_cue(padded_text):
+    """تشخیص نشانه‌های محدودیت خبر به چند استان خاص یا استان‌های منتخب"""
+    if any(has_exact_phrase(padded_text, cue) for cue in MULTI_PROVINCE_RESTRICTION_CUES):
+        return True
+    if PROVINCE_COUNT_REGEX.search(padded_text):
+        return True
+    return False
 
 
 def has_expired_date_in_title(title):
@@ -265,7 +325,7 @@ def has_excluded_content(title, summary, source_type):
         if has_exact_phrase(padded_combined, kw):
             return "foreign", kw
 
-    if source_type in ("rss", "university", "university_hamedan"):
+    if source_type in ("rss", "university", "university_hamedan", "cafenet_news"):
         padded_title = f" {normalize_persian(title)} "
         for kw in config.EXCLUDE_TITLE_KEYWORDS:
             if has_exact_phrase(padded_title, kw):
@@ -291,7 +351,7 @@ def find_matched_keywords(title, summary, source_type="rss"):
         if found_action:
             matched.append(f"{found_org} ({found_action})")
 
-    if not matched and source_type in ("rss", "university", "university_hamedan"):
+    if not matched and source_type in ("rss", "university", "university_hamedan", "cafenet_news"):
         found_domain = next(
             (dom for dom in config.BROAD_24_DOMAIN_MARKERS if has_exact_phrase(padded_text, dom)),
             None,
@@ -304,7 +364,9 @@ def find_matched_keywords(title, summary, source_type="rss"):
             if found_cafe_action:
                 matched.append(f"{found_domain} ({found_cafe_action})")
 
-    if not matched and source_type == "hamedan_recruitment" and len(title) >= 10:
+    if not matched and source_type == "cafenet_news" and len(title) >= 14:
+        matched.append("اخبار تخصصی کافی‌نت")
+    elif not matched and source_type == "hamedan_recruitment" and len(title) >= 10:
         matched.append("آگهی استخدامی همدان")
     elif not matched and source_type == "recruitment_general" and len(title) >= 16:
         matched.append("آگهی استخدامی")
@@ -313,22 +375,29 @@ def find_matched_keywords(title, summary, source_type="rss"):
 
 
 def is_other_province_only(title, source_type="rss"):
-    padded_title = f" {normalize_persian(title)} "
+    """فیلتر سریع جغرافیایی تیتر: فقط سراسری یا شامل همدان مجاز است؛ یک یا چند استان خاص بدون همدان مسدود می‌شود"""
+    padded_title = _clean_text_for_geo_scan(title)
 
+    # اگر نام همدان یا شهرهای همدان در تیتر باشد (چه به‌تنهایی چه در کنار استان‌های دیگر) قطعاً مجاز است
     for loc in config.HAMEDAN_LOCATIONS:
         if has_exact_phrase(padded_title, loc):
             return False, ""
+
+    other_locs = _find_other_provinces_in_padded(padded_title)
+    has_restricted_cue = _has_multi_province_restriction_cue(padded_title)
+
+    # شکار قطعی اخبار چند استان خاص بدون همدان (حتی اگر کلمه «کشور» در تیتر باشد)
+    if len(other_locs) >= 2:
+        return True, f"مختص چند استان غیر از همدان ({'، '.join(other_locs[:3])})"
+    if other_locs and has_restricted_cue:
+        return True, f"مختص استان‌های خاص بدون همدان ({'، '.join(other_locs[:3])})"
 
     for kw in config.NATIONWIDE_KEYWORDS:
         if has_exact_phrase(padded_title, kw):
             return False, ""
 
-    if "خبرگزاری فارس" not in padded_title and has_exact_phrase(padded_title, "فارس"):
-        return True, "فارس"
-
-    for other_loc in config.OTHER_PROVINCES_AND_CITIES:
-        if has_exact_phrase(padded_title, other_loc):
-            return True, other_loc
+    if other_locs:
+        return True, other_locs[0]
 
     if source_type in ("hamedan_recruitment", "university_hamedan"):
         return False, ""
@@ -344,11 +413,13 @@ def is_other_province_only(title, source_type="rss"):
 
 
 def is_full_text_other_province_only(title, full_text, source_type="rss"):
+    """فیلتر جغرافیایی متن کامل: رد کردن اخبار یک استان یا چند استان منتخب بدون حضور همدان (صفر مصرف AI)"""
     if source_type == "university_hamedan":
         return False, ""
 
-    padded_full = f" {normalize_persian(f'{title} {full_text}')} "
+    padded_full = _clean_text_for_geo_scan(f"{title} {full_text}")
 
+    # اگر نام همدان یا شهرهای همدان در متن کامل باشد (مختص همدان یا همدان جزو چند استان) مجاز است
     has_hamedan = any(has_exact_phrase(padded_full, loc) for loc in config.HAMEDAN_LOCATIONS)
     if has_hamedan:
         return False, ""
@@ -359,17 +430,26 @@ def is_full_text_other_province_only(title, full_text, source_type="rss"):
         if has_exact_phrase(padded_full, f"بومی {other_loc}"):
             return True, f"شرط بومی {other_loc}"
 
+    other_locs = _find_other_provinces_in_padded(padded_full)
+    has_restricted_cue = _has_multi_province_restriction_cue(padded_full)
+    has_all_iran_cue = any(
+        has_exact_phrase(padded_full, ph) for ph in ALL_IRAN_ROLLOUT_MARKERS
+    )
+
+    if has_restricted_cue and other_locs and not has_all_iran_cue:
+        return True, f"طرح محدود به استان‌های خاص بدون همدان ({'، '.join(other_locs[:4])})"
+
     has_strong_nationwide = any(
         has_exact_phrase(padded_full, kw) for kw in config.STRONG_NATIONWIDE_FULLTEXT_MARKERS
     )
     if has_strong_nationwide:
         return False, ""
 
-    for other_loc in config.OTHER_PROVINCES_AND_CITIES:
-        if other_loc == "استان فارس":
-            continue
-        if has_exact_phrase(padded_full, other_loc):
-            return True, f"محل خدمت خارج از همدان ({other_loc})"
+    if len(other_locs) >= 2:
+        return True, f"مختص چند استان خارج از همدان ({'، '.join(other_locs[:4])})"
+
+    if other_locs:
+        return True, f"محل اجرا/خدمت خارج از همدان ({other_locs[0]})"
 
     return False, ""
 
@@ -382,7 +462,7 @@ def extract_core_tokens(title):
 
 
 def is_similar_to_published_news(new_title, published_items):
-    """لایه ۵ ضدتکرار دقیق با جلوگیری از شباهت کاذب بین دو بانک یا طرح متفاوت"""
+    """لایه ضدتکرار دقیق بین تمام منابع (آنلاین‌کافه، کافی‌نتی، ایسنا، مهر و...)"""
     new_tokens = set(extract_core_tokens(new_title))
     if len(new_tokens) < 2:
         return False, ""
@@ -601,7 +681,7 @@ def compute_smart_sleep_seconds():
 
 
 def generate_channel_post(title, article_text, published_titles, source_type="rss", pub_date_str="نامشخص"):
-    """داوری دقیق، نگارش جذاب و مشتری‌پسند مخصوص روبیکا، حذف Markdown و جلوگیری قطعی از بریدگی متن"""
+    """داوری دقیق، فیلتر سخت‌گیرانه استانی و ضدتکرار، نگارش جذاب مخصوص روبیکا و قفل ضدبریدگی"""
     headers = {
         "Authorization": f"Bearer {config.GAPGPT_API_KEY}",
         "Content-Type": "application/json",
@@ -623,7 +703,7 @@ def generate_channel_post(title, article_text, published_titles, source_type="rs
         )
 
     recent_list_str = (
-        "\n".join(f"- {t}" for t in published_titles[-50:])
+        "\n".join(f"- {t}" for t in published_titles[-70:])
         or "هنوز پستی در کانال منتشر نشده است."
     )
 
@@ -638,7 +718,10 @@ def generate_channel_post(title, article_text, published_titles, source_type="rs
     elif is_hamedan_uni_source:
         geo_hint = "این خبر از منبع رسمی دانشگاهی استان همدان دریافت شده است (مرتبط با همدان و مجاز — کد SKIP_LOCAL نده)."
     else:
-        geo_hint = "اخبار سراسری ایران، دانشگاه آزاد و پیام نور سراسری، بانک‌ها، وام‌ها، خودروها و یارانه‌ها همگی سراسری و مجاز هستند."
+        geo_hint = (
+            "بررسی کن آیا این خبر سراسری برای کل کشور است، یا مختص یک/چند استان خاص است. "
+            "اگر مختص یک یا چند استان خاص است و همدان جزو آن‌ها نیست، حتماً SKIP_LOCAL بده."
+        )
 
     prompt = f"""
 تو ادمین و کپی‌رایتر بسیار حرفه‌ای، خوش‌قلم و دقیق «کانال تخصصی کافی‌نت آراد» در استان همدان هستی.
@@ -664,19 +747,25 @@ def generate_channel_post(title, article_text, published_titles, source_type="rs
    - تمام ۲۳ حوزه دیگر: اگر خبر دارای جزئیات واقعی درباره ثبت‌نام آزمون یا دانشگاه، انتخاب واحد، حذف و اضافه، شرایط دریافت و ثبت‌نام وام بانکی، طرح فروش خودرو، استخدام سراسری یا همدان، بارگذاری احکام بازنشستگان، دریافت کارت/گواهی/مجوز یا ثبت/اصلاح اطلاعات در یک سامانه آنلاین است، منتشرش کن.
    - اگر خبر فقط گزارش تحلیلی اقتصادی، مصاحبه سیاسی، معرفی محصول آینده یا خبر حوادث است، فقط کلمه SKIP بنویس.
 
-۴. فیلتر جغرافیایی:
-   - تمام طرح‌های فروش خودرو، وام‌های بانکی، یارانه و کالابرگ، آزمون‌های استخدامی سراسری و دانشگاه آزاد/پیام نور/سنجش ذاتاً سراسری هستند؛ هرگز آن‌ها را با SKIP_LOCAL رد نکن.
-   - فقط زمانی کلمه SKIP_LOCAL بنویس که آگهی یا خدمت محلی صراحتاً مختص استان یا شهری غیر از همدان باشد.
+۴. فیلتر جغرافیایی سخت‌گیرانه (بسیار مهم — یک استان یا چند استان خاص):
+   - فقط و فقط در این ۳ حالت خبر از نظر جغرافیایی مجاز است:
+     الف) خبر کاملاً سراسری در کل کشور (شامل همه استان‌های ایران و همدان) باشد؛ مثل فروش خودرو سراسری، یارانه و کالابرگ سراسری، آزمون‌های سنجش/پیام نور/آزاد سراسری و وام‌های سراسری.
+     ب) خبر مختص استان همدان یا شهرهای استان همدان باشد.
+     ج) خبر مربوط به چند استان خاص باشد و نام «همدان» صراحتاً جزو آن استان‌ها ذکر شده باشد.
+   - در هر دو حالت زیر، حتماً و بدون استثنا فقط کلمه SKIP_LOCAL بنویس (حتی اگر موضوع آن وام، مسکن، استخدام، یارانه، مدارس، دانشگاه یا خدمات دولتی باشد):
+     ۱) خبر مربوط به یک استان یا شهر خاص غیر از همدان باشد (مثلاً فقط تهران، فقط اصفهان، فقط البرز، فقط مشهد، فقط خوزستان و...).
+     ۲) خبر مربوط به چند استان خاص، استان‌های منتخب یا اجرای پایلوت در چند استان باشد (مثلاً «در ۵ استان تهران، البرز، اصفهان، فارس و خراسان» یا «ویژه استان‌های شمالی/جنوبی/مرزی») و نام «همدان» در میان آن استان‌ها نباشد.
 
 ۵. بررسی منقضی نبودن مهلت:
    - اگر خبر همین امروز ({today_short_jalali}) منتشر شده و درباره رویداد امروز، فردا یا آینده است، منقضی نیست؛ منتشرش کن.
    - فقط زمانی کلمه SKIP_EXPIRED بنویس که در متن خبر صراحتاً نوشته شده باشد مهلت اقدام آن در گذشته تمام شده است.
 
-۶. بررسی تکراری نبودن موضوع:
-   لیست ۵۰ تیتر واقعی اخیری که قبلاً در کانال ما منتشر شده‌اند:
+۶. بررسی سخت‌گیرانه تکراری نبودن موضوع در تمام منابع:
+   لیست ۷۰ تیتر واقعی اخیری که قبلاً در کانال ما منتشر شده‌اند:
    {recent_list_str}
 
-   - اگر دقیقاً همین رویداد یا بخشنامه (برای همان بانک، همان خودرو یا همان طرح) قبلاً منتشر شده است، کلمه DUPLICATE بنویس (مگر اینکه اطلاعیه جدیدی درباره تمدید مهلت، واریز مرحله جدید یا اعلام نتایج باشد).
+   - توجه: ربات ما هم‌زمان سایت‌های تخصصی کافی‌نت و خبرگزاری‌های بزرگ (ایسنا، مهر، اقتصادآنلاین و...) را رصد می‌کند؛ بنابراین ممکن است یک بخشنامه یا رویداد واحد با دو تیتر متفاوت در دو سایت منتشر شده باشد.
+   - اگر دقیقاً همین رویداد، بخشنامه، طرح فروش یا اطلاعیه (برای همان سازمان، همان بانک، همان خودرو یا همان آزمون) قبلاً در لیست بالا منتشر شده است، حتماً فقط کلمه DUPLICATE بنویس (مگر اینکه خبر جدید حاوی به‌روزرسانی واقعی مانند تمدید مهلت، واریز مرحله جدید یا اعلام نتایج باشد).
 
 ۷. سبک نگارش جذاب، روان و حرفه‌ای مخصوص کانال روبیکا (بسیار مهم — فقط در صورت تایید خبر):
    - ممنوعیت مطلق نشانه‌های Markdown: هرگز از ** یا __ یا ## یا بولت ستاره‌ای (* ) استفاده نکن! پیام‌رسان روبیکا این علامت‌ها را به شکل ستاره‌های خام و زشت نمایش می‌دهد.
@@ -688,7 +777,7 @@ def generate_channel_post(title, article_text, published_titles, source_type="rs
    - زبان روان به جای کپی‌پیست اداری: عبارت‌های خشک و سنگین اداری/حقوقی را به فارسی سلیس و قابل فهم برگردان (مثلاً اگر مبلغی به ریال است، معادل دقیق تومانی آن را در پرانتز کنارش بنویس تا مخاطب راحت متوجه شود)، اما هیچ عدد، تاریخ، قیمت یا شرطی را از خودت حدس نزن و اضافه نکن؛ وفاداری ۱۰۰ درصدی به واقعیت متن الزامی است.
    - طول ایده‌آل و پایان کامل: متن را شلوغ و طولانی نکن (حدود ۵ تا ۸ بخش کوتاه و دقیق کافی است) و حتماً همه جمله‌ها را کامل به پایان برسان.
    - خط آخر بدنه (دعوت به اقدام هوشمندانه): در پایان بدنه، یک جمله کوتاه و صمیمی با ایموجی 💡 اضافه کن که مخاطب را برای انجام ثبت‌نام، استعلام یا پیگیری آنلاین همین موضوع به خدمات کافی‌نت آراد راهنمایی کند (بدون نوشتن آدرس، شماره تماس یا آیدی کانال، چون فوتر کامل به‌طور خودکار در پایین اضافه می‌شود).
-   - ممنوعیت مطلق ذکر نام یا لینک سایت منبع خبری (مثل اقتصادآنلاین، تجارت‌نیوز، پدال، مهر، ایسنا، آنا و...).
+   - ممنوعیت مطلق ذکر نام یا لینک سایت منبع خبری (مثل آنلاین کافه، دستیار کافی‌نت، کافی‌نتی، اقتصادآنلاین، تجارت‌نیوز، پدال، مهر، ایسنا، آنا و...).
 
 تیتر خبر: {title}
 وضعیت جغرافیایی: {geo_hint}
@@ -705,7 +794,8 @@ def generate_channel_post(title, article_text, published_titles, source_type="rs
                     "content": (
                         f"تو سردبیر و کپی‌رایتر حرفه‌ای کانال تخصصی کافی‌نت آراد در استان همدان هستی. امروز {today_full_str} است. "
                         "پست‌ها را با لحنی روان، جذاب، خوش‌خوان و بدون هیچ علامت Markdown (بدون ** یا *) مخصوص پیام‌رسان روبیکا بنویس، "
-                        "جمله‌ها را کاملاً تمام کن، نام منبع خبری را هرگز ذکر نکن و فقط اخبار کامل و کاربردی را منتشر کن."
+                        "اخبار یک یا چند استان خاص بدون همدان را حتماً با SKIP_LOCAL و اخبار تکراری را با DUPLICATE رد کن، "
+                        "جمله‌ها را کاملاً تمام کن و نام هیچ سایت منبع خبری را ذکر نکن."
                     ),
                 },
                 {"role": "user", "content": prompt},
@@ -737,7 +827,6 @@ def generate_channel_post(title, article_text, published_titles, source_type="rs
                 ai_output = clean_markdown_for_rubika(ai_output)
                 ai_output = repair_post_hashtags(ai_output)
 
-                # قفل ضدبریدگی: اگر پاسخ ناقص مانده بود، هرگز منتشر نکن و با مدل بعدی تلاش کن
                 truncated, trunc_reason = is_truncated_output(ai_output, finish_reason=finish_reason)
                 if truncated:
                     print(f"   ⚠️ خروجی مدل {model_name} ناتمام تشخیص داده شد ({trunc_reason})؛ در حال تلاش با مدل جایگزین...")
@@ -780,7 +869,6 @@ def run_single_cycle():
 
     history = load_posted_history()
 
-    # اولویت اول در ساعت ۲۱:۰۰ شب: انتشار دقیق لیست شبانه قیمت بازار، کارخانه و اختلاف خودروها
     maybe_publish_daily_car_prices(history)
 
     seen_links = {canonicalize_url(l) for l in history["seen_links"]}
@@ -946,7 +1034,7 @@ def run_single_cycle():
                 continue
 
             if final_post == "SKIP_LOCAL":
-                print("   📍 هوش مصنوعی پس از خواندن متن کامل تشخیص داد این خبر مختص استان دیگری است (رد شد).")
+                print("   📍 هوش مصنوعی پس از خواندن متن کامل تشخیص داد این خبر مختص یک/چند استان غیر از همدان است (رد شد).")
                 register_seen(history, seen_links, seen_titles, link, title)
                 continue
 
@@ -1002,7 +1090,7 @@ def main():
     print(f"🚀 نسخه ماژولار، بهینه‌شده، ضدخبرقدیمی، تصویری و قیمت شبانه خودرو ربات کافی‌نت آراد ({config.CHANNEL_DISPLAY_ID}) راه‌اندازی شد!")
     print(f"📅 تاریخ امروز سیستم (ایران): {today_info['jalali_str']} | فیلتر تازگی: {freshness_label}")
     print(f"🚗 گزارش شبانه قیمت بازار و کارخانه خودرو: {'فعال (رأس ساعت ' + f'{CAR_PRICE_POST_HOUR:02d}:{CAR_PRICE_POST_MINUTE:02d}' + ' هر شب به وقت ایران)' if ENABLE_DAILY_CAR_PRICES else 'غیرفعال'}")
-    print(f"📚 تعداد منابع فعال: {len(config.SOURCES)} منبع (همدان + دانشگاه پیام نور/گلستان و آزاد + خودرو + سراسری)")
+    print(f"📚 تعداد منابع فعال: {len(config.SOURCES)} منبع (سایت‌های تخصصی کافی‌نت + همدان + دانشگاه‌ها + خودرو + سراسری)")
     print(
         f"🖼️ سیستم شکار تصاویر بخشنامه و جدول: "
         f"{'فعال (' + ('همه بخشنامه‌ها' if config.IMAGE_SCOPE == 'all' else 'فقط خودرو') + ' | Vision: ' + ('فعال' if config.USE_VISION_VERIFICATION else 'غیرفعال') + ')' if config.ENABLE_CIRCULAR_IMAGES else 'غیرفعال'}"

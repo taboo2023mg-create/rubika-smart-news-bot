@@ -49,6 +49,23 @@ PERSIAN_MONTH_MAP = {
     "اسفند": 12,
 }
 
+# لینک‌های غیرخبری در سایت‌های تخصصی کافی‌نت (صفحه‌بندی، ابزارها، دسته‌بندی‌ها، ورود/ثبت‌نام)
+CAFENET_EXCLUDED_URL_PARTS = (
+    "/category/", "/tag/", "/tags/", "/author/", "/page/", "?page=", "&page=",
+    "/login", "/register", "/signup", "/signin", "/account", "/profile",
+    "/cart", "/checkout", "/shop", "/product", "/contact", "/about",
+    "/terms", "/privacy", "/faq", "/pricing", "/plan", "/panel", "/dashboard",
+    "/tools", "/tool/", "/forms", "/form/", "/wp-content/", "/wp-json/", "/feed",
+    "/search", "?s=",
+)
+
+# عبارات دکمه‌ای و عمومی که هرگز نباید به عنوان تیتر خبر ثبت شوند
+CAFENET_GENERIC_CTA_TEXTS = {
+    "مشاهده خبر", "مشاهده", "ادامه مطلب", "ادامه خبر", "بیشتر بخوانید",
+    "مطالعه بیشتر", "خواندن خبر", "جزئیات خبر", "مشاهده جزئیات",
+    "مشاهده همه", "اخبار کافی نت", "اخبار کافی نت ها", "اخبار", "read more",
+}
+
 HTTP_SESSION = requests.Session()
 HTTP_SESSION.headers.update(config.HEADERS)
 
@@ -373,7 +390,7 @@ def _extract_publish_date_from_soup(soup, url=""):
         return dt_url, has_t_url
 
     date_candidates = article_scope.select(
-        ".post-date, .entry-date, .news-date, .published, .publish-date, .item-date, .date-time, .tarikh"
+        ".post-date, .entry-date, .news-date, .published, .publish-date, .item-date, .date-time, .tarikh, .date"
     )
     for el in date_candidates:
         if el.find_parent(["nav", "footer", "aside"]):
@@ -385,6 +402,11 @@ def _extract_publish_date_from_soup(soup, url=""):
         dt_val, has_t = _parse_iso_or_rfc_datetime(txt)
         if dt_val:
             return dt_val, has_t
+
+    header_text = article_scope.get_text(" ", strip=True)[:700]
+    dt_val, has_t = _parse_persian_date_from_text(header_text)
+    if dt_val:
+        return dt_val, has_t
 
     return None, False
 
@@ -453,8 +475,57 @@ def clean_html_text(raw_html):
     return re.sub(r"\s+", " ", text).strip()
 
 
+def _extract_card_title_for_link(a_tag):
+    """استخراج تیتر تمیز از تگ لینک یا کارت والد (برای مقابله با دکمه‌های «مشاهده خبر» و کارت‌های تمام‌لینک)"""
+    child_heading = a_tag.find(["h1", "h2", "h3", "h4"])
+    if child_heading:
+        h_txt = re.sub(r"\s+", " ", child_heading.get_text(" ", strip=True)).strip()
+        if 10 <= len(h_txt) <= 190:
+            return h_txt
+
+    txt = re.sub(r"\s+", " ", a_tag.get_text(" ", strip=True)).strip()
+    norm_txt = normalize_persian(txt)
+
+    if not norm_txt or norm_txt in CAFENET_GENERIC_CTA_TEXTS or norm_txt.startswith(("مشاهده ", "ادامه ", "بیشتر ")):
+        card_parent = a_tag.find_parent(["article", "li"])
+        if card_parent is None:
+            parent_div = a_tag.find_parent("div")
+            if parent_div is not None and len(parent_div.find_all("a", href=True)) <= 4:
+                card_parent = parent_div
+        if card_parent is not None:
+            for h_tag in card_parent.find_all(["h2", "h3", "h4", "h1"]):
+                cand = re.sub(r"\s+", " ", h_tag.get_text(" ", strip=True)).strip()
+                norm_cand = normalize_persian(cand)
+                if 12 <= len(cand) <= 190 and norm_cand not in CAFENET_GENERIC_CTA_TEXTS:
+                    return cand
+
+    return txt
+
+
+def _extract_card_date_for_link(a_tag):
+    """استخراج تاریخ احتمالی چاپ‌شده روی کارت خبر در صفحه فهرست"""
+    card_parent = a_tag.find_parent(["article", "li", "div"])
+    if not card_parent or len(card_parent.find_all("a", href=True)) > 6:
+        return None, False
+
+    time_tag = card_parent.find("time")
+    if time_tag:
+        dt_attr = time_tag.get("datetime") or time_tag.get("content") or ""
+        if dt_attr:
+            dt_val, has_t = _parse_iso_or_rfc_datetime(dt_attr)
+            if dt_val:
+                return dt_val, has_t
+        t_txt = time_tag.get_text(" ", strip=True)
+        dt_val, has_t = _parse_persian_date_from_text(t_txt)
+        if dt_val:
+            return dt_val, has_t
+
+    card_txt = card_parent.get_text(" ", strip=True)[:350]
+    return _parse_persian_date_from_text(card_txt)
+
+
 def extract_web_entries_from_soup(soup, web_url, base_domain, source_type):
-    """استخراج دومرحله‌ای لینک‌های واقعی آگهی و اطلاعیه‌های دانشگاهی از بدنه اصلی صفحه"""
+    """استخراج دومرحله‌ای لینک‌های واقعی آگهی، اطلاعیه‌های دانشگاهی و اخبار سایت‌های تخصصی کافی‌نت"""
     for tag in soup(["script", "style", "nav", "header", "footer", "aside"]):
         tag.decompose()
 
@@ -462,7 +533,11 @@ def extract_web_entries_from_soup(soup, web_url, base_domain, source_type):
         widget.decompose()
 
     clean_web_url = canonicalize_url(web_url)
-    min_len = 10 if source_type in ("hamedan_recruitment", "university", "university_hamedan") else 18
+    min_len = (
+        10
+        if source_type in ("hamedan_recruitment", "university", "university_hamedan")
+        else (12 if source_type == "cafenet_news" else 18)
+    )
     general_job_markers = ("استخدام", "دعوت به همکاری", "همکاری", "آزمون", "فراخوان", "جذب")
 
     entries = []
@@ -489,18 +564,46 @@ def extract_web_entries_from_soup(soup, web_url, base_domain, source_type):
             if any(frag in lower_href for frag in config.EXCLUDED_URL_FRAGMENTS):
                 continue
 
-            txt = re.sub(r"\s+", " ", a_tag.get_text(" ", strip=True)).strip()
+            if source_type == "cafenet_news":
+                if any(frag in lower_href for frag in CAFENET_EXCLUDED_URL_PARTS):
+                    continue
+                if re.search(r"\.(jpg|jpeg|png|webp|pdf|zip|rar|mp4)(\?.*)?$", lower_href):
+                    continue
+                txt = _extract_card_title_for_link(a_tag)
+            else:
+                txt = re.sub(r"\s+", " ", a_tag.get_text(" ", strip=True)).strip()
+
             norm_txt = normalize_persian(txt)
 
-            if len(txt) < min_len or len(txt) > 190 or norm_txt in config.GENERIC_NAV_TITLES:
+            if (
+                len(txt) < min_len
+                or len(txt) > 190
+                or norm_txt in config.GENERIC_NAV_TITLES
+                or norm_txt in CAFENET_GENERIC_CTA_TEXTS
+            ):
                 continue
 
-            if norm_txt.startswith(("استخدام استان", "استخدام های ", "اگهی های ", "صفحه ", "مشاهده ")):
+            if norm_txt.startswith(("استخدام استان", "استخدام های ", "اگهی های ", "صفحه ", "مشاهده ", "ادامه ")):
                 continue
 
             pub_dt, has_time = _extract_date_from_url(href)
+            if not pub_dt and source_type == "cafenet_news":
+                pub_dt, has_time = _extract_card_date_for_link(a_tag)
 
-            if source_type == "hamedan_recruitment":
+            if source_type == "cafenet_news":
+                parsed_href = urlparse(href)
+                path_parts = [p for p in parsed_href.path.split("/") if p]
+                is_news_id_url = bool(re.search(r"/news/\d+/?$", parsed_href.path))
+                is_post_slug = (len(path_parts) >= 1 and len(path_parts[-1]) >= 4 and path_parts[-1] != "news")
+                in_content_block = bool(a_tag.find_parent(["article", "main", "h1", "h2", "h3", "h4", "li"]))
+                if is_news_id_url or (is_post_slug and (in_content_block or len(txt) >= 18)):
+                    seen_urls.add(clean_href)
+                    entries.append({
+                        "title": txt, "summary": txt, "link": href,
+                        "published_at": pub_dt, "has_time": has_time,
+                    })
+
+            elif source_type == "hamedan_recruitment":
                 has_job_id = bool(re.search(r"/\d{4,}", href))
                 has_marker = any(m in txt for m in config.HAMEDAN_JOB_MARKERS)
                 in_article_header = bool(a_tag.find_parent(["article", "h2", "h3", "h4"]))
@@ -638,14 +741,12 @@ def _pick_largest_from_srcset(srcset_str, page_url):
 
 
 def _pick_best_src_from_img(img_tag, page_url):
-    # ۱. اگر تصویر داخل لینک مستقیم به نسخه باکیفیت‌تر است (بسیار رایج در بخشنامه‌های خودرویی و دانشگاهی)
     parent_a = img_tag.find_parent("a", href=True)
     if parent_a:
         href = (parent_a.get("href") or "").strip()
         if re.search(r"\.(jpg|jpeg|png|webp)(\?.*)?$", href, re.IGNORECASE):
             return urljoin(page_url, href).split("#")[0]
 
-    # ۲. بررسی تگ والد <picture> و <source> با اولویت نسخه باکیفیت
     parent_pic = img_tag.find_parent("picture")
     if parent_pic:
         best_pic_url = ""
@@ -661,13 +762,11 @@ def _pick_best_src_from_img(img_tag, page_url):
         if best_pic_url:
             return best_pic_url
 
-    # ۳. بررسی ویژگی‌های Lazy-Load
     for attr in ("data-lazy-src", "data-src", "data-original", "data-full-url", "data-large-file"):
         val = (img_tag.get(attr) or "").strip()
         if val and not val.startswith("data:image/"):
             return urljoin(page_url, val).split("#")[0]
 
-    # ۴. بررسی srcset خود تگ img
     srcset_url = _pick_largest_from_srcset(
         (img_tag.get("srcset") or img_tag.get("data-srcset") or "").strip(),
         page_url,
@@ -675,7 +774,6 @@ def _pick_best_src_from_img(img_tag, page_url):
     if srcset_url:
         return srcset_url
 
-    # ۵. ویژگی src استاندارد
     src = (img_tag.get("src") or "").strip()
     if src and not src.startswith("data:image/"):
         return urljoin(page_url, src).split("#")[0]
@@ -721,7 +819,6 @@ def _extract_candidate_image_urls(roots, page_url):
         is_preferred = any(
             normalize_persian(w) in alt_text for w in config.PREFERRED_IMAGE_URL_WORDS
         )
-        # اولویت ۰: دارای کلیدواژه جدول/بخشنامه در بدنه | ۱: بدنه متن | ۲: دارای کلیدواژه در کادر مقاله | ۳: کادر مقاله
         if is_preferred and is_in_primary_body:
             priority = 0
         elif is_preferred:
@@ -749,7 +846,6 @@ def _extract_candidate_image_urls(roots, page_url):
             ctx = f"{img.get('alt', '')} {img.get('title', '')} {fig_caption}"
             _register_candidate(full_url, ctx, is_primary)
 
-        # شکار لینک‌های مستقیم دانلود یا نمایش جدول/بخشنامه در بدنه خبر (بدون تگ img)
         for a_tag in root.find_all("a", href=True):
             href = (a_tag.get("href") or "").strip()
             if re.search(r"\.(jpg|jpeg|png|webp)(\?.*)?$", href, re.IGNORECASE):
@@ -792,7 +888,6 @@ def fetch_article_details(url, fallback_summary):
             or soup
         )
 
-        # کادر گسترده‌تر مقاله برای پیدا کردن عکس‌های بخشنامه و اینفوگرافیک بیرون از .news-text
         article_root = (
             soup.select_one(
                 "article, .single-news, .news-detail, .news-page, .item-detail, .post, .single, main"
