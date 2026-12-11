@@ -21,7 +21,8 @@ IRAN_TZ = timezone(timedelta(hours=3, minutes=30))
 MAX_NEWS_AGE_DAYS = int(
     os.getenv("MAX_NEWS_AGE_DAYS", str(getattr(config, "MAX_NEWS_AGE_DAYS", 0)))
 )
-MIDNIGHT_GRACE_MINUTES = 90
+# ارفاق ۶ ساعته پس از نیمه‌شب برای اطلاعیه‌هایی که آخر شب (۲۱ تا ۲۳:۵۹) منتشر شده‌اند
+MIDNIGHT_GRACE_MINUTES = 360
 
 JALALI_MONTH_NAMES = [
     "فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور",
@@ -64,7 +65,26 @@ CAFENET_EXCLUDED_URL_PARTS = (
     "/samane", "/systems", "/eblagh-adliran", "/sana/", "/links",
 )
 
-# دامنه‌های غیرخبری (اینماد، شبکه‌های اجتماعی و تبلیغات) که نباید هنگام استخراج آدرس اصلی خبر از net120.ir دنبال شوند
+# لینک‌های منویی و غیرآگهی در صفحات کاریابی (مثل ایران استخدام)
+JOB_BOARD_EXCLUDED_EXACT_PATHS = {
+    "/estekhdam",
+    "/jobs",
+    "/search",
+    "/register",
+    "/login",
+    "/employers",
+}
+
+JOB_BOARD_STATIC_TITLES = {
+    "جستجوی ازمون های استخدامی",
+    "جستجوی اگهی های استخدامی",
+    "درج اگهی استخدام",
+    "مشاهده همه اگهی ها",
+    "همه اگهی های استخدام",
+    "صفحه اصلی",
+}
+
+# دامنه‌های غیرخبری که نباید هنگام استخراج آدرس اصلی خبر از net120.ir دنبال شوند
 NET120_IGNORED_EXTERNAL_DOMAINS = (
     "net120.ir",
     "enamad.ir",
@@ -84,14 +104,12 @@ NET120_IGNORED_EXTERNAL_DOMAINS = (
     "sabavision.com",
 )
 
-# عبارات دکمه‌ای و عمومی که هرگز نباید به عنوان تیتر خبر ثبت شوند
 CAFENET_GENERIC_CTA_TEXTS = {
     "مشاهده خبر", "مشاهده", "ادامه مطلب", "ادامه خبر", "بیشتر بخوانید",
     "مطالعه بیشتر", "خواندن خبر", "جزئیات خبر", "مشاهده جزئیات",
     "مشاهده همه", "اخبار کافی نت", "اخبار کافی نت ها", "اخبار", "read more",
 }
 
-# عبارات شاخص صفحات ثابت آموزشی/فهرست سامانه‌ها (غیرخبری)
 CAFENET_STATIC_TITLE_PHRASES = (
     "آموزش کافی نت",
     "سایت ها و سامانه ها",
@@ -172,8 +190,7 @@ def _is_ignored_net120_external_url(url):
 
 
 def _extract_net120_external_article_url(soup, page_url):
-    """استخراج لینک واقعی خبر اصلی از داخل تگ <iframe> یا دکمه «ورود به سایت ...» در صفحه NewsShow نت ۱۲۰"""
-    # اولویت ۱: تگ <iframe> که سایت منبع اصلی را نمایش می‌دهد
+    """استخراج لینک واقعی خبر اصلی از داخل تگ iframe یا دکمه «ورود به سایت ...» در صفحه NewsShow نت ۱۲۰"""
     for iframe in soup.find_all("iframe"):
         src = (iframe.get("src") or iframe.get("data-src") or "").strip()
         if not src:
@@ -182,7 +199,6 @@ def _extract_net120_external_article_url(soup, page_url):
         if not _is_ignored_net120_external_url(full_src):
             return full_src
 
-    # اولویت ۲: لینک خروجی صریح «ورود به سایت ...» یا مشاهده خبر در منبع
     fallback_ext = ""
     for a_tag in soup.find_all("a", href=True):
         href = (a_tag.get("href") or "").strip()
@@ -245,7 +261,6 @@ def ensure_net120_login(force=False, verbose=True):
             "Origin": "https://net120.ir",
             "Accept": "application/json, text/javascript, */*; q=0.01",
         }
-        # allow_redirects=False برای جلوگیری از هدایت سرور IIS به /default.aspx (404)
         r_post = _raw_http_post(
             "https://net120.ir/Home/IsValidateUser",
             data=payload,
@@ -417,7 +432,7 @@ def _to_latin_digits(text):
 
 
 def _parse_relative_persian_time(text):
-    """تبدیل زمان‌های نسبی فارسی (مانند «18 دقیقه پیش»، «2 ساعت پیش»، «دیروز») به datetime ایران"""
+    """تبدیل زمان‌های نسبی فارسی (مانند «18 دقیقه پیش»، «2 ساعت پیش»، «۳ روز پیش»، «دیروز») به datetime ایران"""
     if not text:
         return None, False
 
@@ -457,6 +472,32 @@ def _parse_relative_persian_time(text):
         return now_iran, False
 
     return None, False
+
+
+def _clean_job_board_title_and_date(raw_title):
+    """استخراج تاریخ نسبی و تمیزسازی برچسب‌های اضافی انتهای کارت آگهی در سایت‌های کاریابی (با حفظ نام شهرها)"""
+    if not raw_title:
+        return "", None, False
+
+    pub_dt, has_time = _parse_relative_persian_time(raw_title)
+    cleaned = re.sub(r"\s+", " ", raw_title).strip()
+
+    cleaned = re.sub(
+        r"\s*(?:[۰-۹0-9]+|یک)\s*(?:ثانیه|دقیقه|ساعت|روز|هفته|ماه)\s*(?:پیش|قبل)\s*$",
+        "",
+        cleaned,
+    )
+    cleaned = re.sub(r"\s*(?:لحظاتی\s+پیش|امروز|دیروز|پریروز)\s*$", "", cleaned)
+    cleaned = re.sub(r"\s*\(\s*حقوق\s+توافقی\s*\)\s*$", "", cleaned)
+    cleaned = re.sub(
+        r"\s*(?:تمام\s*وقت|پاره\s*وقت|ساعات\s+کاری\s+مختلف|دورکاری|شناور|پروژه‌ای|پروژه\s+ای)\s*$",
+        "",
+        cleaned,
+    )
+    cleaned = re.sub(r"\s*\(\s*حقوق\s+توافقی\s*\)\s*$", "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+
+    return cleaned, pub_dt, has_time
 
 
 def _parse_iso_or_rfc_datetime(raw_str):
@@ -733,7 +774,6 @@ def safe_http_get(url, timeout=15, extra_headers=None):
 
         resp = _raw_http_get(url, timeout=timeout, extra_headers=merged_headers or None)
 
-        # اگر نشست منقضی شده بود و سرور به /Login ریدایرکت کرد، یک‌بار لاگین مجدد خودکار انجام بده
         if has_creds and _is_net120_login_url(resp.url):
             _NET120_LOGGED_IN = False
             if ensure_net120_login(force=True):
@@ -871,13 +911,18 @@ def extract_web_entries_from_soup(soup, web_url, base_domain, source_type):
         widget.decompose()
 
     clean_web_url = canonicalize_url(web_url)
+    job_source_types = ("hamedan_recruitment", "recruitment_general", "national_recruitment")
     min_len = (
         10
         if source_type in ("hamedan_recruitment", "university", "university_hamedan")
-        else (20 if source_type == "cafenet_news" else 18)
+        else (20 if source_type == "cafenet_news" else 14)
     )
-    max_len = 220 if source_type == "cafenet_news" else 190
-    general_job_markers = ("استخدام", "دعوت به همکاری", "همکاری", "آزمون", "فراخوان", "جذب")
+    max_len = 220 if source_type in ("cafenet_news",) + job_source_types else 190
+    general_job_markers = (
+        "استخدام", "دعوت به همکاری", "همکاری", "آزمون", "فراخوان", "جذب",
+        "بهورز", "پزشک", "کارشناس", "تکنسین", "نتایج", "کارنامه",
+        "ثبت نام", "ثبت‌نام", "منابع", "کارت ورود", "شرایط فروش",
+    )
 
     entries = []
     seen_urls = set()
@@ -903,6 +948,10 @@ def extract_web_entries_from_soup(soup, web_url, base_domain, source_type):
             if any(frag in lower_href for frag in config.EXCLUDED_URL_FRAGMENTS):
                 continue
 
+            parsed_href_check = urlparse(href)
+            if parsed_href_check.path.rstrip("/").lower() in JOB_BOARD_EXCLUDED_EXACT_PATHS:
+                continue
+
             pub_dt, has_time = _extract_date_from_url(href)
 
             if source_type == "cafenet_news":
@@ -915,6 +964,11 @@ def extract_web_entries_from_soup(soup, web_url, base_domain, source_type):
                     txt, net120_dt, net120_has_t = _parse_and_clean_net120_title(txt)
                     if not pub_dt and net120_dt:
                         pub_dt, has_time = net120_dt, net120_has_t
+            elif source_type in job_source_types:
+                raw_txt = re.sub(r"\s+", " ", a_tag.get_text(" ", strip=True)).strip()
+                txt, job_dt, job_has_t = _clean_job_board_title_and_date(raw_txt)
+                if not pub_dt and job_dt:
+                    pub_dt, has_time = job_dt, job_has_t
             else:
                 txt = re.sub(r"\s+", " ", a_tag.get_text(" ", strip=True)).strip()
 
@@ -925,6 +979,7 @@ def extract_web_entries_from_soup(soup, web_url, base_domain, source_type):
                 or len(txt) > max_len
                 or norm_txt in config.GENERIC_NAV_TITLES
                 or norm_txt in CAFENET_GENERIC_CTA_TEXTS
+                or norm_txt in JOB_BOARD_STATIC_TITLES
             ):
                 continue
 
@@ -934,7 +989,7 @@ def extract_web_entries_from_soup(soup, web_url, base_domain, source_type):
                 if any(normalize_persian(ph) in norm_txt for ph in CAFENET_STATIC_TITLE_PHRASES):
                     continue
 
-            if norm_txt.startswith(("استخدام استان", "استخدام های ", "اگهی های ", "صفحه ", "مشاهده ", "ادامه ")):
+            if norm_txt.startswith(("استخدام استان", "استخدام های ", "اگهی های ", "صفحه ", "مشاهده ", "ادامه ", "جستجوی ")):
                 continue
 
             if not pub_dt and source_type == "cafenet_news" and not _is_net120_url(href):
@@ -966,9 +1021,11 @@ def extract_web_entries_from_soup(soup, web_url, base_domain, source_type):
                         "published_at": pub_dt, "has_time": has_time,
                     })
 
-            elif source_type == "hamedan_recruitment":
+            elif source_type in job_source_types:
                 has_job_id = bool(re.search(r"/\d{4,}", href))
-                has_marker = any(m in txt for m in config.HAMEDAN_JOB_MARKERS)
+                has_marker = any(m in txt for m in config.HAMEDAN_JOB_MARKERS) or any(
+                    m in txt for m in general_job_markers
+                )
                 in_article_header = bool(a_tag.find_parent(["article", "h2", "h3", "h4"]))
                 if has_marker or has_job_id or in_article_header:
                     seen_urls.add(clean_href)
@@ -1069,6 +1126,25 @@ def fetch_entries_from_source(source):
             continue
 
     return entries, f"عدم دریافت (وضعیت: {last_status})"
+
+
+def _remove_headline_link_lists(root):
+    """حذف لیست‌های تیترهای «آخرین اخبار / پربازدیدها» پیش از استخراج متن اصلی خبر"""
+    for list_tag in list(root.find_all(["ul", "ol"])):
+        li_items = list_tag.find_all("li", recursive=False)
+        if len(li_items) < 3:
+            continue
+        link_heavy_count = 0
+        for li in li_items:
+            li_txt = re.sub(r"\s+", " ", li.get_text(" ", strip=True))
+            if not li_txt:
+                continue
+            a_tags = li.find_all("a", href=True)
+            a_txt = " ".join(re.sub(r"\s+", " ", a.get_text(" ", strip=True)) for a in a_tags)
+            if a_txt and (len(a_txt) / len(li_txt)) >= 0.72:
+                link_heavy_count += 1
+        if (link_heavy_count / len(li_items)) >= 0.75:
+            list_tag.decompose()
 
 
 def _extract_table_lines(content_root):
@@ -1227,7 +1303,7 @@ def _extract_candidate_image_urls(roots, page_url):
 
 
 def fetch_article_details(url, fallback_summary):
-    """باز کردن صفحه اصلی خبر (همراه با دنبال کردن خودکار iframe منبع اصلی در net120.ir) و استخراج متن، جداول و تصاویر"""
+    """باز کردن صفحه اصلی خبر (با دنبال کردن خودکار iframe در net120.ir و حذف فهرست اخبار جانبی)"""
     if not url:
         return {"text": fallback_summary, "image_urls": [], "published_at": None, "has_time": False}
     try:
@@ -1241,7 +1317,7 @@ def fetch_article_details(url, fallback_summary):
 
         soup = BeautifulSoup(response.content, "html.parser")
 
-        # اگر خبر از net120.ir/NewsShow بود، آدرس واقعی خبر را از <iframe> یا لینک منبع استخراج کرده و همان صفحه اصلی را بخوان
+        # اگر خبر از net120.ir/NewsShow بود، آدرس واقعی خبر را از iframe یا لینک منبع استخراج کرده و همان صفحه اصلی را بخوان
         if _is_net120_url(effective_url):
             ext_url = _extract_net120_external_article_url(soup, effective_url)
             if ext_url:
@@ -1261,14 +1337,19 @@ def fetch_article_details(url, fallback_summary):
         for widget in soup.select(
             ".sidebar, #sidebar, .widget, .widgets, .related-posts, .related-news, "
             ".more-news, .box-related, .also-read, .tags, .post-tags, .side-bar, .related, .comments, "
-            ".banner, .ads, .advert, .advertisement"
+            ".banner, .ads, .advert, .advertisement, .latest-news, .last-news, .most-visited, "
+            ".most-viewed, .hot-news, .breaking-news, .ticker, .news-ticker, .other-news, "
+            ".similar-news, .related-articles, .suggested-news, .top-news, .news-list"
         ):
             widget.decompose()
 
         content_root = (
             soup.select_one(
-                ".news-text, .news-body, .article-body, .entry-content, .post-content, "
-                ".single-content, .item-text, article, main"
+                "[itemprop='articleBody'], .item-body, .item-fulltext, .news-text, .news-body, "
+                ".news_body, .news_text, .article-body, .article-content, .entry-content, "
+                ".post-content, .post-body, .single-content, .item-text, .news-content, "
+                ".detail-body, .content-body, .body-text, .job-description, .job-content, "
+                ".body, article, main"
             )
             or soup
         )
@@ -1280,9 +1361,19 @@ def fetch_article_details(url, fallback_summary):
             or content_root
         )
 
+        _remove_headline_link_lists(content_root)
+
         paragraphs = []
         for el in content_root.find_all(["p", "li", "h2", "h3", "h4", "blockquote"]):
             txt = re.sub(r"\s+", " ", el.get_text(" ", strip=True)).strip()
+            if not txt:
+                continue
+            if el.name in ("h2", "h3", "h4"):
+                a_child = el.find("a", href=True)
+                if a_child:
+                    a_txt = re.sub(r"\s+", " ", a_child.get_text(" ", strip=True)).strip()
+                    if a_txt and (len(a_txt) / len(txt)) >= 0.85:
+                        continue
             if (
                 len(txt) >= 12
                 and "کلیه حقوق" not in txt

@@ -110,11 +110,19 @@ SOURCES = [
         ],
     },
     {
-        "name": "ای‌استخدام (آگهی‌های اختصاصی شهر همدان)",
+        "name": "ایران استخدام (آگهی‌های اختصاصی شهر همدان)",
         "type": "hamedan_recruitment",
         "urls": [],
         "fallback_webs": [
-            "https://www.e-estekhdam.com/jobs/%D8%A7%D8%B3%D8%AA%D8%AE%D8%AF%D8%A7%D9%85-%D8%AF%D8%B1-%D9%87%D9%85%D8%AF%D8%A7%D9%86",
+            "https://iranestekhdam.ir/category/%D8%A2%DA%AF%D9%87%DB%8C-%D8%A7%D8%B3%D8%AA%D8%AE%D8%AF%D8%A7%D9%85-%D9%87%D9%85%D8%AF%D8%A7%D9%86",
+        ],
+    },
+    {
+        "name": "ایران استخدام (استخدام‌های دولتی و سازمانی سراسری)",
+        "type": "recruitment_general",
+        "urls": [],
+        "fallback_webs": [
+            "https://iranestekhdam.ir/category/%D8%A7%D8%B3%D8%AA%D8%AE%D8%AF%D8%A7%D9%85-%D8%AF%D9%88%D9%84%D8%AA%DB%8C-%D8%B3%D8%A7%D8%B2%D9%85%D8%A7%D9%86%DB%8C-%D8%B3%D8%B1%D8%A7%D8%B3%D8%B1%DB%8C",
         ],
     },
     {
