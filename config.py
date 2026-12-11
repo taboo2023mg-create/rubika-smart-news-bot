@@ -75,11 +75,11 @@ HEADERS = {
 # ۴. فهرست ۱۹ منبع سالم، سریع و اولویت‌بندی‌شده
 SOURCES = [
     {
-        "name": "دستیار کافی‌نت (آنلاین کافه)",
+        "name": "کافی‌نت یار نت ۱۲۰",
         "type": "cafenet_news",
         "urls": [],
         "fallback_webs": [
-            "https://onlinecofe.ir/news/",
+            "https://net120.ir/News",
         ],
     },
     {
@@ -89,6 +89,14 @@ SOURCES = [
         "fallback_webs": [
             "https://cafeneti.com/news/",
             "https://cafeneti.com/",
+        ],
+    },
+    {
+        "name": "دستیار کافی‌نت (آنلاین کافه)",
+        "type": "cafenet_news",
+        "urls": [],
+        "fallback_webs": [
+            "https://onlinecofe.ir/news/",
         ],
     },
     # ۱. صفحات و فیدهای اختصاصی استخدام استان همدان (اولویت اول)
