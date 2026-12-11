@@ -99,6 +99,32 @@ SOURCES = [
             "https://onlinecofe.ir/news/",
         ],
     },
+    {
+        "name": "بازارکار جهاد دانشگاهی (استخدام و آزمون‌های رسمی)",
+        "type": "rss",
+        "urls": [
+            "https://bazarekar.ir/fa/rss",
+        ],
+        "fallback_webs": [
+            "https://bazarekar.ir/fa/archive",
+        ],
+    },
+    {
+        "name": "ای‌استخدام (آگهی‌های اختصاصی شهر همدان)",
+        "type": "hamedan_recruitment",
+        "urls": [],
+        "fallback_webs": [
+            "https://www.e-estekhdam.com/jobs/%D8%A7%D8%B3%D8%AA%D8%AE%D8%AF%D8%A7%D9%85-%D8%AF%D8%B1-%D9%87%D9%85%D8%AF%D8%A7%D9%86",
+        ],
+    },
+    {
+        "name": "ایران استخدام (آگهی‌های اختصاصی شهر اسدآباد)",
+        "type": "hamedan_recruitment",
+        "urls": [],
+        "fallback_webs": [
+            "https://iranestekhdam.ir/category/%D8%A7%D8%B3%D8%AA%D8%AE%D8%AF%D8%A7%D9%85-%D8%B4%D9%87%D8%B1-%D8%A7%D8%B3%D8%AF%D8%A2%D8%A8%D8%A7%D8%AF",
+        ],
+    },
     # ۱. صفحات و فیدهای اختصاصی استخدام استان همدان (اولویت اول)
     {
         "name": "ایران استخدام (ویژه همدان)",
@@ -159,6 +185,22 @@ SOURCES = [
         "urls": ["https://www.e-estekhdam.com/feed", "https://www.e-estekhdam.com/rss"],
         "fallback_webs": ["https://www.e-estekhdam.com/"],
         "type": "recruitment_general",
+    },
+    {
+        "name": "خبرگزاری ایرنا (سراسری)",
+        "type": "rss",
+        "urls": [
+            "https://www.irna.ir/rss",
+        ],
+        "fallback_webs": [],
+    },
+    {
+        "name": "خبرگزاری ایرنا همدان",
+        "type": "rss",
+        "urls": [
+            "https://www.irna.ir/rss/tp/1036",
+        ],
+        "fallback_webs": [],
     },
 
     # ۴. منابع خبری اختصاصی استان همدان
