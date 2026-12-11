@@ -64,6 +64,26 @@ CAFENET_EXCLUDED_URL_PARTS = (
     "/samane", "/systems", "/eblagh-adliran", "/sana/", "/links",
 )
 
+# دامنه‌های غیرخبری (اینماد، شبکه‌های اجتماعی و تبلیغات) که نباید هنگام استخراج آدرس اصلی خبر از net120.ir دنبال شوند
+NET120_IGNORED_EXTERNAL_DOMAINS = (
+    "net120.ir",
+    "enamad.ir",
+    "trustseal.enamad.ir",
+    "samandehi.ir",
+    "ble.ir",
+    "bale.ai",
+    "eitaa.com",
+    "rubika.ir",
+    "t.me",
+    "telegram.me",
+    "instagram.com",
+    "aparat.com",
+    "google.com",
+    "googletagmanager.com",
+    "yektanet.com",
+    "sabavision.com",
+)
+
 # عبارات دکمه‌ای و عمومی که هرگز نباید به عنوان تیتر خبر ثبت شوند
 CAFENET_GENERIC_CTA_TEXTS = {
     "مشاهده خبر", "مشاهده", "ادامه مطلب", "ادامه خبر", "بیشتر بخوانید",
@@ -98,12 +118,25 @@ def _raw_http_get(url, timeout=15, extra_headers=None):
         return HTTP_SESSION.get(url, timeout=timeout, headers=extra_headers, verify=False)
 
 
-def _raw_http_post(url, data=None, timeout=15, extra_headers=None):
-    """درخواست خام POST با مدیریت خودکار خطای گواهی SSL"""
+def _raw_http_post(url, data=None, timeout=15, extra_headers=None, allow_redirects=True):
+    """درخواست خام POST با مدیریت خودکار خطای گواهی SSL و کنترل ریدایرکت"""
     try:
-        return HTTP_SESSION.post(url, data=data, timeout=timeout, headers=extra_headers)
+        return HTTP_SESSION.post(
+            url,
+            data=data,
+            timeout=timeout,
+            headers=extra_headers,
+            allow_redirects=allow_redirects,
+        )
     except requests.exceptions.SSLError:
-        return HTTP_SESSION.post(url, data=data, timeout=timeout, headers=extra_headers, verify=False)
+        return HTTP_SESSION.post(
+            url,
+            data=data,
+            timeout=timeout,
+            headers=extra_headers,
+            allow_redirects=allow_redirects,
+            verify=False,
+        )
 
 
 def _is_net120_url(url):
@@ -122,8 +155,53 @@ def _is_net120_login_url(url):
         return False
 
 
+def _is_ignored_net120_external_url(url):
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https"):
+            return True
+        host = parsed.netloc.lower()
+        if not host:
+            return True
+        for dom in NET120_IGNORED_EXTERNAL_DOMAINS:
+            if host == dom or host.endswith(f".{dom}"):
+                return True
+        return False
+    except Exception:
+        return True
+
+
+def _extract_net120_external_article_url(soup, page_url):
+    """استخراج لینک واقعی خبر اصلی از داخل تگ <iframe> یا دکمه «ورود به سایت ...» در صفحه NewsShow نت ۱۲۰"""
+    # اولویت ۱: تگ <iframe> که سایت منبع اصلی را نمایش می‌دهد
+    for iframe in soup.find_all("iframe"):
+        src = (iframe.get("src") or iframe.get("data-src") or "").strip()
+        if not src:
+            continue
+        full_src = urljoin(page_url, src).split("#")[0]
+        if not _is_ignored_net120_external_url(full_src):
+            return full_src
+
+    # اولویت ۲: لینک خروجی صریح «ورود به سایت ...» یا مشاهده خبر در منبع
+    fallback_ext = ""
+    for a_tag in soup.find_all("a", href=True):
+        href = (a_tag.get("href") or "").strip()
+        if not href or href.startswith(("#", "javascript:", "mailto:", "tel:")):
+            continue
+        full_href = urljoin(page_url, href).split("#")[0]
+        if _is_ignored_net120_external_url(full_href):
+            continue
+        link_txt = re.sub(r"\s+", " ", a_tag.get_text(" ", strip=True))
+        if any(k in link_txt for k in ("ورود به سایت", "مشاهده خبر", "مشاهده در", "ادامه خبر", "سایت منبع")):
+            return full_href
+        if not fallback_ext and len(urlparse(full_href).path.strip("/")) >= 2:
+            fallback_ext = full_href
+
+    return fallback_ext
+
+
 def ensure_net120_login(force=False, verbose=True):
-    """ورود خودکار دائمی به اشتراک net120.ir از طریق AJAX /Home/IsValidateUser با اطلاعات داخل .env"""
+    """ورود خودکار دائمی به اشتراک net120.ir بدون دنبال کردن ریدایرکت /default.aspx و با تشخیص کوکی .ASPXAUTH"""
     global _NET120_LOGGED_IN, _NET120_LAST_FAIL_TS
 
     mobile = os.getenv("NET120_MOBILE", "").strip()
@@ -131,7 +209,7 @@ def ensure_net120_login(force=False, verbose=True):
     if not mobile or not password:
         return False
 
-    if not force and _NET120_LOGGED_IN:
+    if not force and _NET120_LOGGED_IN and (".ASPXAUTH" in HTTP_SESSION.cookies):
         return True
 
     now_ts = time.time()
@@ -167,41 +245,30 @@ def ensure_net120_login(force=False, verbose=True):
             "Origin": "https://net120.ir",
             "Accept": "application/json, text/javascript, */*; q=0.01",
         }
+        # allow_redirects=False برای جلوگیری از هدایت سرور IIS به /default.aspx (404)
         r_post = _raw_http_post(
             "https://net120.ir/Home/IsValidateUser",
             data=payload,
             timeout=15,
             extra_headers=ajax_headers,
+            allow_redirects=False,
         )
 
-        login_ok = False
-        err_msg = f"HTTP {r_post.status_code}"
-        if r_post.status_code == 200:
-            try:
-                res_json = r_post.json()
-                success_val = res_json.get("Success")
-                if success_val is None:
-                    success_val = res_json.get("success")
-                if bool(success_val):
-                    login_ok = True
-                else:
-                    err_msg = str(
-                        res_json.get("Message")
-                        or res_json.get("message")
-                        or "اطلاعات ورود توسط سرور تایید نشد"
-                    )
-            except ValueError:
-                if r_post.cookies or HTTP_SESSION.cookies:
-                    login_ok = True
-                else:
-                    err_msg = "پاسخ غیرJSON بدون کوکی نشست"
+        body_text = r_post.text or ""
+        has_auth_cookie = (".ASPXAUTH" in HTTP_SESSION.cookies) or (".ASPXAUTH" in r_post.cookies)
+        has_success_json = bool(re.search(r'"success"\s*:\s*true', body_text, re.IGNORECASE))
 
-        if login_ok:
+        if has_auth_cookie or has_success_json:
             _NET120_LOGGED_IN = True
             _NET120_LAST_FAIL_TS = 0.0
             if verbose:
                 print("   🔐 ورود خودکار به اشتراک نت ۱۲۰ (net120.ir) با موفقیت انجام شد.")
             return True
+
+        err_msg = f"HTTP {r_post.status_code}"
+        m_msg = re.search(r'"message"\s*:\s*"([^"]+)"', body_text, re.IGNORECASE)
+        if m_msg:
+            err_msg = m_msg.group(1)
 
         _NET120_LOGGED_IN = False
         _NET120_LAST_FAIL_TS = time.time()
@@ -349,6 +416,49 @@ def _to_latin_digits(text):
     return text.translate(trans)
 
 
+def _parse_relative_persian_time(text):
+    """تبدیل زمان‌های نسبی فارسی (مانند «18 دقیقه پیش»، «2 ساعت پیش»، «دیروز») به datetime ایران"""
+    if not text:
+        return None, False
+
+    cleaned = _to_latin_digits(text).replace("ي", "ی").replace("ك", "ک").replace("\u200c", " ")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    now_iran = datetime.now(IRAN_TZ)
+
+    if any(
+        k in cleaned
+        for k in ("لحظاتی پیش", "لحظاتی قبل", "چند لحظه پیش", "چند ثانیه پیش", "کمتر از یک دقیقه", "هم اکنون")
+    ):
+        return now_iran, True
+
+    cleaned_num = re.sub(r"\bیک\s+(ثانیه|دقیقه|ساعت|روز|هفته|ماه)\b", r"1 \1", cleaned)
+    m = re.search(r"(\d+)\s*(ثانیه|دقیقه|ساعت|روز|هفته|ماه)\s*(?:پیش|قبل)", cleaned_num)
+    if m:
+        val = int(m.group(1))
+        unit = m.group(2)
+        if unit == "ثانیه":
+            return now_iran - timedelta(seconds=val), True
+        if unit == "دقیقه":
+            return now_iran - timedelta(minutes=val), True
+        if unit == "ساعت":
+            return now_iran - timedelta(hours=val), True
+        if unit == "روز":
+            return now_iran - timedelta(days=val), False
+        if unit == "هفته":
+            return now_iran - timedelta(days=val * 7), False
+        if unit == "ماه":
+            return now_iran - timedelta(days=val * 30), False
+
+    if "دیروز" in cleaned:
+        return now_iran - timedelta(days=1), False
+    if "پریروز" in cleaned:
+        return now_iran - timedelta(days=2), False
+    if "امروز" in cleaned:
+        return now_iran, False
+
+    return None, False
+
+
 def _parse_iso_or_rfc_datetime(raw_str):
     if not raw_str:
         return None, False
@@ -425,6 +535,32 @@ def _parse_persian_date_from_text(text):
             pass
 
     return None, False
+
+
+def _parse_and_clean_net120_title(raw_title):
+    """حذف ایموجی پین و پسوند «(منبع - X دقیقه پیش)» از تیترهای net120.ir همراه با استخراج تاریخ دقیق"""
+    if not raw_title:
+        return "", None, False
+
+    cleaned = re.sub(r"^[\s📌📍🔹🔸•\-\*]+", "", raw_title).strip()
+    pub_dt = None
+    has_time = False
+
+    m = re.search(r"\s*\(([^()]{2,80})\)\s*$", cleaned)
+    if m:
+        inner = m.group(1).strip()
+        dt_rel, has_t_rel = _parse_relative_persian_time(inner)
+        if dt_rel:
+            pub_dt, has_time = dt_rel, has_t_rel
+            cleaned = cleaned[:m.start()].strip()
+        else:
+            dt_abs, has_t_abs = _parse_persian_date_from_text(inner)
+            if dt_abs:
+                pub_dt, has_time = dt_abs, has_t_abs
+                cleaned = cleaned[:m.start()].strip()
+
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned, pub_dt, has_time
 
 
 def _extract_parenthetical_persian_date(text):
@@ -668,7 +804,7 @@ def _extract_card_title_for_link(a_tag):
     child_heading = a_tag.find(["h1", "h2", "h3", "h4", "h5", "h6"])
     if child_heading:
         h_txt = re.sub(r"\s+", " ", child_heading.get_text(" ", strip=True)).strip()
-        if 10 <= len(h_txt) <= 190:
+        if 10 <= len(h_txt) <= 220:
             return h_txt
 
     txt = re.sub(r"\s+", " ", a_tag.get_text(" ", strip=True)).strip()
@@ -686,7 +822,7 @@ def _extract_card_title_for_link(a_tag):
             for h_tag in card_parent.find_all(["h2", "h3", "h4", "h5", "h6", "h1"]):
                 cand = re.sub(r"\s+", " ", h_tag.get_text(" ", strip=True)).strip()
                 norm_cand = normalize_persian(cand)
-                if 12 <= len(cand) <= 190 and norm_cand not in CAFENET_GENERIC_CTA_TEXTS:
+                if 12 <= len(cand) <= 220 and norm_cand not in CAFENET_GENERIC_CTA_TEXTS:
                     return cand
 
     return txt
@@ -740,6 +876,7 @@ def extract_web_entries_from_soup(soup, web_url, base_domain, source_type):
         if source_type in ("hamedan_recruitment", "university", "university_hamedan")
         else (20 if source_type == "cafenet_news" else 18)
     )
+    max_len = 220 if source_type == "cafenet_news" else 190
     general_job_markers = ("استخدام", "دعوت به همکاری", "همکاری", "آزمون", "فراخوان", "جذب")
 
     entries = []
@@ -766,12 +903,18 @@ def extract_web_entries_from_soup(soup, web_url, base_domain, source_type):
             if any(frag in lower_href for frag in config.EXCLUDED_URL_FRAGMENTS):
                 continue
 
+            pub_dt, has_time = _extract_date_from_url(href)
+
             if source_type == "cafenet_news":
                 if any(frag in lower_href for frag in CAFENET_EXCLUDED_URL_PARTS):
                     continue
                 if re.search(r"\.(jpg|jpeg|png|webp|pdf|zip|rar|mp4)(\?.*)?$", lower_href):
                     continue
                 txt = _extract_card_title_for_link(a_tag)
+                if _is_net120_url(href):
+                    txt, net120_dt, net120_has_t = _parse_and_clean_net120_title(txt)
+                    if not pub_dt and net120_dt:
+                        pub_dt, has_time = net120_dt, net120_has_t
             else:
                 txt = re.sub(r"\s+", " ", a_tag.get_text(" ", strip=True)).strip()
 
@@ -779,7 +922,7 @@ def extract_web_entries_from_soup(soup, web_url, base_domain, source_type):
 
             if (
                 len(txt) < min_len
-                or len(txt) > 190
+                or len(txt) > max_len
                 or norm_txt in config.GENERIC_NAV_TITLES
                 or norm_txt in CAFENET_GENERIC_CTA_TEXTS
             ):
@@ -794,15 +937,14 @@ def extract_web_entries_from_soup(soup, web_url, base_domain, source_type):
             if norm_txt.startswith(("استخدام استان", "استخدام های ", "اگهی های ", "صفحه ", "مشاهده ", "ادامه ")):
                 continue
 
-            pub_dt, has_time = _extract_date_from_url(href)
-            if not pub_dt and source_type == "cafenet_news":
+            if not pub_dt and source_type == "cafenet_news" and not _is_net120_url(href):
                 pub_dt, has_time = _extract_card_date_for_link(a_tag, title_text=txt)
 
             if source_type == "cafenet_news":
                 parsed_href = urlparse(href)
                 path_parts = [p for p in parsed_href.path.split("/") if p]
                 is_news_id_url = bool(
-                    re.search(r"/news(?:/[^/]+)?/\d+/?$", parsed_href.path, re.IGNORECASE)
+                    re.search(r"/(?:news|newsshow)(?:/[^/]+)?/\d+(?:/|$)", parsed_href.path, re.IGNORECASE)
                     or (
                         "/news" in parsed_href.path.lower()
                         and re.search(r"(?:^|&)id=\d+", parsed_href.query, re.IGNORECASE)
@@ -1085,7 +1227,7 @@ def _extract_candidate_image_urls(roots, page_url):
 
 
 def fetch_article_details(url, fallback_summary):
-    """باز کردن صفحه اصلی خبر و استخراج کامل تمام بندها، زیرتیترها، جداول و تصاویر کاندید"""
+    """باز کردن صفحه اصلی خبر (همراه با دنبال کردن خودکار iframe منبع اصلی در net120.ir) و استخراج متن، جداول و تصاویر"""
     if not url:
         return {"text": fallback_summary, "image_urls": [], "published_at": None, "has_time": False}
     try:
@@ -1093,11 +1235,25 @@ def fetch_article_details(url, fallback_summary):
         if response.status_code != 200:
             return {"text": fallback_summary, "image_urls": [], "published_at": None, "has_time": False}
 
-        if _is_net120_url(url) and _is_net120_login_url(response.url):
+        effective_url = response.url or url
+        if _is_net120_url(effective_url) and _is_net120_login_url(effective_url):
             return {"text": fallback_summary, "image_urls": [], "published_at": None, "has_time": False}
 
         soup = BeautifulSoup(response.content, "html.parser")
-        pub_dt, has_time = _extract_publish_date_from_soup(soup, url=url)
+
+        # اگر خبر از net120.ir/NewsShow بود، آدرس واقعی خبر را از <iframe> یا لینک منبع استخراج کرده و همان صفحه اصلی را بخوان
+        if _is_net120_url(effective_url):
+            ext_url = _extract_net120_external_article_url(soup, effective_url)
+            if ext_url:
+                try:
+                    ext_resp = safe_http_get(ext_url, timeout=15)
+                    if ext_resp.status_code == 200 and len(ext_resp.content) > 500:
+                        soup = BeautifulSoup(ext_resp.content, "html.parser")
+                        effective_url = ext_resp.url or ext_url
+                except Exception:
+                    pass
+
+        pub_dt, has_time = _extract_publish_date_from_soup(soup, url=effective_url)
 
         for tag in soup(["script", "style", "nav", "header", "footer", "aside"]):
             tag.decompose()
@@ -1169,7 +1325,7 @@ def fetch_article_details(url, fallback_summary):
         roots_for_images = [content_root]
         if article_root is not content_root:
             roots_for_images.append(article_root)
-        image_urls = _extract_candidate_image_urls(roots_for_images, url)
+        image_urls = _extract_candidate_image_urls(roots_for_images, effective_url)
 
         return {
             "text": full_text,
