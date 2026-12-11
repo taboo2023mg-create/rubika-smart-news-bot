@@ -49,7 +49,7 @@ PERSIAN_MONTH_MAP = {
     "اسفند": 12,
 }
 
-# لینک‌های غیرخبری در سایت‌های تخصصی کافی‌نت (صفحه‌بندی، ابزارها، دسته‌بندی‌ها، ورود/ثبت‌نام)
+# لینک‌های غیرخبری و صفحات ثابت راهنما در سایت‌های تخصصی کافی‌نت
 CAFENET_EXCLUDED_URL_PARTS = (
     "/category/", "/tag/", "/tags/", "/author/", "/page/", "?page=", "&page=",
     "/login", "/register", "/signup", "/signin", "/account", "/profile",
@@ -57,6 +57,8 @@ CAFENET_EXCLUDED_URL_PARTS = (
     "/terms", "/privacy", "/faq", "/pricing", "/plan", "/panel", "/dashboard",
     "/tools", "/tool/", "/forms", "/form/", "/wp-content/", "/wp-json/", "/feed",
     "/search", "?s=",
+    "/amoozesh", "/tutorial", "/guide", "/services", "/service/",
+    "/samane", "/systems", "/eblagh-adliran", "/sana/", "/links",
 )
 
 # عبارات دکمه‌ای و عمومی که هرگز نباید به عنوان تیتر خبر ثبت شوند
@@ -65,6 +67,16 @@ CAFENET_GENERIC_CTA_TEXTS = {
     "مطالعه بیشتر", "خواندن خبر", "جزئیات خبر", "مشاهده جزئیات",
     "مشاهده همه", "اخبار کافی نت", "اخبار کافی نت ها", "اخبار", "read more",
 }
+
+# عبارات شاخص صفحات ثابت آموزشی/فهرست سامانه‌ها (غیرخبری)
+CAFENET_STATIC_TITLE_PHRASES = (
+    "آموزش کافی نت",
+    "سایت ها و سامانه ها",
+    "معرفی سامانه",
+    "فهرست سامانه",
+    "لیست سامانه",
+    "لینک سامانه",
+)
 
 HTTP_SESSION = requests.Session()
 HTTP_SESSION.headers.update(config.HEADERS)
@@ -278,6 +290,28 @@ def _parse_persian_date_from_text(text):
         except Exception:
             pass
 
+    return None, False
+
+
+def _extract_parenthetical_persian_date(text):
+    """استخراج تاریخ انتشار درج‌شده در پرانتز انتهای تیتر مانند «(۱۹ آذر ۱۴۰۵)»"""
+    if not text:
+        return None, False
+    cleaned = _to_latin_digits(text).replace("ي", "ی").replace("ك", "ک").replace("\u200c", " ")
+    m = re.search(
+        r"\(\s*(\d{1,2})\s+(فروردین|اردیبهشت|اردی بهشت|خرداد|تیر|مرداد|شهریور|مهر|آبان|ابان|آذر|اذر|دی|بهمن|اسفند)\s+(13\d{2}|14\d{2})\s*\)",
+        cleaned,
+    )
+    if m:
+        try:
+            jd = int(m.group(1))
+            jm = PERSIAN_MONTH_MAP.get(m.group(2))
+            jy = int(m.group(3))
+            if jm and 1 <= jd <= 31:
+                gy, gm, gd = jalali_to_gregorian(jy, jm, jd)
+                return datetime(gy, gm, gd, 12, 0, 0, tzinfo=IRAN_TZ), False
+        except Exception:
+            pass
     return None, False
 
 
@@ -502,8 +536,14 @@ def _extract_card_title_for_link(a_tag):
     return txt
 
 
-def _extract_card_date_for_link(a_tag):
-    """استخراج تاریخ احتمالی چاپ‌شده روی کارت خبر در صفحه فهرست"""
+def _extract_card_date_for_link(a_tag, title_text=""):
+    """استخراج مطمئن تاریخ انتشار از پرانتز انتهای تیتر یا تگ‌های رسمی تاریخ روی کارت خبر"""
+    # ۱. استخراج تاریخ رسمی داخل پرانتز در تیتر (مانند سبک cafeneti.com: «... (۱۹ آذر ۱۴۰۵)»)
+    dt_paren, has_t_paren = _extract_parenthetical_persian_date(title_text)
+    if dt_paren:
+        return dt_paren, has_t_paren
+
+    # ۲. جستجو در تگ‌های رسمی <time> یا کلاس‌های تاریخ داخل کارت اختصاصی خبر
     card_parent = a_tag.find_parent(["article", "li", "div"])
     if not card_parent or len(card_parent.find_all("a", href=True)) > 6:
         return None, False
@@ -520,8 +560,16 @@ def _extract_card_date_for_link(a_tag):
         if dt_val:
             return dt_val, has_t
 
-    card_txt = card_parent.get_text(" ", strip=True)[:350]
-    return _parse_persian_date_from_text(card_txt)
+    for el in card_parent.select(".date, .post-date, .entry-date, .news-date, .publish-date, .tarikh, .meta-date"):
+        el_txt = el.get_text(" ", strip=True)
+        dt_val, has_t = _parse_persian_date_from_text(el_txt)
+        if dt_val:
+            return dt_val, has_t
+        dt_val, has_t = _parse_iso_or_rfc_datetime(el_txt)
+        if dt_val:
+            return dt_val, has_t
+
+    return None, False
 
 
 def extract_web_entries_from_soup(soup, web_url, base_domain, source_type):
@@ -536,7 +584,7 @@ def extract_web_entries_from_soup(soup, web_url, base_domain, source_type):
     min_len = (
         10
         if source_type in ("hamedan_recruitment", "university", "university_hamedan")
-        else (12 if source_type == "cafenet_news" else 18)
+        else (20 if source_type == "cafenet_news" else 18)
     )
     general_job_markers = ("استخدام", "دعوت به همکاری", "همکاری", "آزمون", "فراخوان", "جذب")
 
@@ -583,12 +631,19 @@ def extract_web_entries_from_soup(soup, web_url, base_domain, source_type):
             ):
                 continue
 
+            if source_type == "cafenet_news":
+                # رد قطعی کارت‌های کوتاه منو/راهنمای ۲-۳ کلمه‌ای و صفحات ثابت آموزشی
+                if len(norm_txt.split()) < 4:
+                    continue
+                if any(normalize_persian(ph) in norm_txt for ph in CAFENET_STATIC_TITLE_PHRASES):
+                    continue
+
             if norm_txt.startswith(("استخدام استان", "استخدام های ", "اگهی های ", "صفحه ", "مشاهده ", "ادامه ")):
                 continue
 
             pub_dt, has_time = _extract_date_from_url(href)
             if not pub_dt and source_type == "cafenet_news":
-                pub_dt, has_time = _extract_card_date_for_link(a_tag)
+                pub_dt, has_time = _extract_card_date_for_link(a_tag, title_text=txt)
 
             if source_type == "cafenet_news":
                 parsed_href = urlparse(href)
@@ -596,7 +651,7 @@ def extract_web_entries_from_soup(soup, web_url, base_domain, source_type):
                 is_news_id_url = bool(re.search(r"/news/\d+/?$", parsed_href.path))
                 is_post_slug = (len(path_parts) >= 1 and len(path_parts[-1]) >= 4 and path_parts[-1] != "news")
                 in_content_block = bool(a_tag.find_parent(["article", "main", "h1", "h2", "h3", "h4", "li"]))
-                if is_news_id_url or (is_post_slug and (in_content_block or len(txt) >= 18)):
+                if is_news_id_url or (is_post_slug and (in_content_block or len(txt) >= 24)):
                     seen_urls.add(clean_href)
                     entries.append({
                         "title": txt, "summary": txt, "link": href,
