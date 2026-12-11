@@ -1,5 +1,6 @@
 import os
 import re
+import time
 import calendar
 from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
@@ -49,12 +50,14 @@ PERSIAN_MONTH_MAP = {
     "اسفند": 12,
 }
 
-# لینک‌های غیرخبری و صفحات ثابت راهنما در سایت‌های تخصصی کافی‌نت
+# لینک‌های غیرخبری، صفحات ثابت راهنما و منوهای پنل کاربری در سایت‌های تخصصی کافی‌نت
 CAFENET_EXCLUDED_URL_PARTS = (
     "/category/", "/tag/", "/tags/", "/author/", "/page/", "?page=", "&page=",
-    "/login", "/register", "/signup", "/signin", "/account", "/profile",
-    "/cart", "/checkout", "/shop", "/product", "/contact", "/about",
-    "/terms", "/privacy", "/faq", "/pricing", "/plan", "/panel", "/dashboard",
+    "/login", "/logout", "/signout", "/register", "/signup", "/signin",
+    "/account", "/profile", "/cart", "/checkout", "/shop", "/product",
+    "/contact", "/about", "/terms", "/privacy", "/faq", "/pricing", "/plan",
+    "/panel", "/dashboard", "/ticket", "/support", "/wallet", "/payment",
+    "/subscription", "/package", "/tariff", "/home/index",
     "/tools", "/tool/", "/forms", "/form/", "/wp-content/", "/wp-json/", "/feed",
     "/search", "?s=",
     "/amoozesh", "/tutorial", "/guide", "/services", "/service/",
@@ -80,6 +83,137 @@ CAFENET_STATIC_TITLE_PHRASES = (
 
 HTTP_SESSION = requests.Session()
 HTTP_SESSION.headers.update(config.HEADERS)
+
+# وضعیت احراز هویت خودکار برای سایت اشتراکی کافی‌نت یار نت ۱۲۰ (net120.ir)
+_NET120_LOGGED_IN = False
+_NET120_LAST_FAIL_TS = 0.0
+_NET120_FAIL_COOLDOWN_SECONDS = 600
+
+
+def _raw_http_get(url, timeout=15, extra_headers=None):
+    """درخواست خام GET با مدیریت خودکار خطای گواهی SSL در برخی سایت‌ها"""
+    try:
+        return HTTP_SESSION.get(url, timeout=timeout, headers=extra_headers)
+    except requests.exceptions.SSLError:
+        return HTTP_SESSION.get(url, timeout=timeout, headers=extra_headers, verify=False)
+
+
+def _raw_http_post(url, data=None, timeout=15, extra_headers=None):
+    """درخواست خام POST با مدیریت خودکار خطای گواهی SSL"""
+    try:
+        return HTTP_SESSION.post(url, data=data, timeout=timeout, headers=extra_headers)
+    except requests.exceptions.SSLError:
+        return HTTP_SESSION.post(url, data=data, timeout=timeout, headers=extra_headers, verify=False)
+
+
+def _is_net120_url(url):
+    try:
+        host = urlparse(url).netloc.lower()
+        return host == "net120.ir" or host.endswith(".net120.ir")
+    except Exception:
+        return False
+
+
+def _is_net120_login_url(url):
+    try:
+        path = urlparse(url).path.lower()
+        return "/login" in path
+    except Exception:
+        return False
+
+
+def ensure_net120_login(force=False, verbose=True):
+    """ورود خودکار دائمی به اشتراک net120.ir از طریق AJAX /Home/IsValidateUser با اطلاعات داخل .env"""
+    global _NET120_LOGGED_IN, _NET120_LAST_FAIL_TS
+
+    mobile = os.getenv("NET120_MOBILE", "").strip()
+    password = os.getenv("NET120_PASSWORD", "").strip()
+    if not mobile or not password:
+        return False
+
+    if not force and _NET120_LOGGED_IN:
+        return True
+
+    now_ts = time.time()
+    if not force and _NET120_LAST_FAIL_TS and (now_ts - _NET120_LAST_FAIL_TS) < _NET120_FAIL_COOLDOWN_SECONDS:
+        return False
+
+    try:
+        login_page_url = "https://net120.ir/Login"
+        r_get = _raw_http_get(login_page_url, timeout=15)
+
+        payload = {}
+        try:
+            soup = BeautifulSoup(r_get.content, "html.parser")
+            form = (
+                soup.find("form", id="frmSendCode")
+                or soup.find("form", id="frmlogin")
+                or soup.find("form")
+            )
+            if form:
+                for hidden_inp in form.find_all("input", attrs={"type": "hidden"}):
+                    h_name = (hidden_inp.get("name") or "").strip()
+                    if h_name:
+                        payload[h_name] = hidden_inp.get("value", "")
+        except Exception:
+            pass
+
+        payload["mobile"] = mobile
+        payload["password"] = password
+
+        ajax_headers = {
+            "X-Requested-With": "XMLHttpRequest",
+            "Referer": login_page_url,
+            "Origin": "https://net120.ir",
+            "Accept": "application/json, text/javascript, */*; q=0.01",
+        }
+        r_post = _raw_http_post(
+            "https://net120.ir/Home/IsValidateUser",
+            data=payload,
+            timeout=15,
+            extra_headers=ajax_headers,
+        )
+
+        login_ok = False
+        err_msg = f"HTTP {r_post.status_code}"
+        if r_post.status_code == 200:
+            try:
+                res_json = r_post.json()
+                success_val = res_json.get("Success")
+                if success_val is None:
+                    success_val = res_json.get("success")
+                if bool(success_val):
+                    login_ok = True
+                else:
+                    err_msg = str(
+                        res_json.get("Message")
+                        or res_json.get("message")
+                        or "اطلاعات ورود توسط سرور تایید نشد"
+                    )
+            except ValueError:
+                if r_post.cookies or HTTP_SESSION.cookies:
+                    login_ok = True
+                else:
+                    err_msg = "پاسخ غیرJSON بدون کوکی نشست"
+
+        if login_ok:
+            _NET120_LOGGED_IN = True
+            _NET120_LAST_FAIL_TS = 0.0
+            if verbose:
+                print("   🔐 ورود خودکار به اشتراک نت ۱۲۰ (net120.ir) با موفقیت انجام شد.")
+            return True
+
+        _NET120_LOGGED_IN = False
+        _NET120_LAST_FAIL_TS = time.time()
+        if verbose:
+            print(f"   ⚠️ ورود خودکار به نت ۱۲۰ ناموفق بود ({err_msg})؛ تلاش مجدد پس از ۱۰ دقیقه.")
+        return False
+    except Exception as e:
+        _NET120_LOGGED_IN = False
+        _NET120_LAST_FAIL_TS = time.time()
+        if verbose:
+            print(f"   ⚠️ خطای ارتباطی در ورود خودکار به نت ۱۲۰: {str(e)[:60]}")
+        return False
 
 
 def gregorian_to_jalali(gy, gm, gd):
@@ -446,11 +580,31 @@ def _extract_publish_date_from_soup(soup, url=""):
 
 
 def safe_http_get(url, timeout=15, extra_headers=None):
-    """دریافت ایمن صفحه یا تصویر با مدیریت خودکار خطای گواهی SSL در برخی سایت‌های دانشگاهی"""
-    try:
-        return HTTP_SESSION.get(url, timeout=timeout, headers=extra_headers)
-    except requests.exceptions.SSLError:
-        return HTTP_SESSION.get(url, timeout=timeout, headers=extra_headers, verify=False)
+    """دریافت ایمن صفحه یا تصویر با مدیریت خودکار SSL و احراز هویت خودکار برای net120.ir"""
+    global _NET120_LOGGED_IN
+
+    if _is_net120_url(url) and not _is_net120_login_url(url):
+        merged_headers = dict(extra_headers) if extra_headers else {}
+        manual_cookie = os.getenv("NET120_COOKIE", "").strip()
+        has_creds = bool(
+            os.getenv("NET120_MOBILE", "").strip() and os.getenv("NET120_PASSWORD", "").strip()
+        )
+
+        if has_creds:
+            ensure_net120_login(force=False)
+        elif manual_cookie and "Cookie" not in merged_headers:
+            merged_headers["Cookie"] = manual_cookie
+
+        resp = _raw_http_get(url, timeout=timeout, extra_headers=merged_headers or None)
+
+        # اگر نشست منقضی شده بود و سرور به /Login ریدایرکت کرد، یک‌بار لاگین مجدد خودکار انجام بده
+        if has_creds and _is_net120_login_url(resp.url):
+            _NET120_LOGGED_IN = False
+            if ensure_net120_login(force=True):
+                resp = _raw_http_get(url, timeout=timeout, extra_headers=merged_headers or None)
+        return resp
+
+    return _raw_http_get(url, timeout=timeout, extra_headers=extra_headers)
 
 
 def canonicalize_url(url):
@@ -510,8 +664,8 @@ def clean_html_text(raw_html):
 
 
 def _extract_card_title_for_link(a_tag):
-    """استخراج تیتر تمیز از تگ لینک یا کارت والد (برای مقابله با دکمه‌های «مشاهده خبر» و کارت‌های تمام‌لینک)"""
-    child_heading = a_tag.find(["h1", "h2", "h3", "h4"])
+    """استخراج تیتر تمیز از تگ لینک یا کارت والد (سازگار با دکمه‌های «مشاهده خبر» و کارت‌های Bootstrap 5)"""
+    child_heading = a_tag.find(["h1", "h2", "h3", "h4", "h5", "h6"])
     if child_heading:
         h_txt = re.sub(r"\s+", " ", child_heading.get_text(" ", strip=True)).strip()
         if 10 <= len(h_txt) <= 190:
@@ -523,11 +677,13 @@ def _extract_card_title_for_link(a_tag):
     if not norm_txt or norm_txt in CAFENET_GENERIC_CTA_TEXTS or norm_txt.startswith(("مشاهده ", "ادامه ", "بیشتر ")):
         card_parent = a_tag.find_parent(["article", "li"])
         if card_parent is None:
+            card_parent = a_tag.find_parent("div", class_=re.compile(r"\bcard\b", re.IGNORECASE))
+        if card_parent is None:
             parent_div = a_tag.find_parent("div")
             if parent_div is not None and len(parent_div.find_all("a", href=True)) <= 4:
                 card_parent = parent_div
         if card_parent is not None:
-            for h_tag in card_parent.find_all(["h2", "h3", "h4", "h1"]):
+            for h_tag in card_parent.find_all(["h2", "h3", "h4", "h5", "h6", "h1"]):
                 cand = re.sub(r"\s+", " ", h_tag.get_text(" ", strip=True)).strip()
                 norm_cand = normalize_persian(cand)
                 if 12 <= len(cand) <= 190 and norm_cand not in CAFENET_GENERIC_CTA_TEXTS:
@@ -538,12 +694,10 @@ def _extract_card_title_for_link(a_tag):
 
 def _extract_card_date_for_link(a_tag, title_text=""):
     """استخراج مطمئن تاریخ انتشار از پرانتز انتهای تیتر یا تگ‌های رسمی تاریخ روی کارت خبر"""
-    # ۱. استخراج تاریخ رسمی داخل پرانتز در تیتر (مانند سبک cafeneti.com: «... (۱۹ آذر ۱۴۰۵)»)
     dt_paren, has_t_paren = _extract_parenthetical_persian_date(title_text)
     if dt_paren:
         return dt_paren, has_t_paren
 
-    # ۲. جستجو در تگ‌های رسمی <time> یا کلاس‌های تاریخ داخل کارت اختصاصی خبر
     card_parent = a_tag.find_parent(["article", "li", "div"])
     if not card_parent or len(card_parent.find_all("a", href=True)) > 6:
         return None, False
@@ -632,7 +786,6 @@ def extract_web_entries_from_soup(soup, web_url, base_domain, source_type):
                 continue
 
             if source_type == "cafenet_news":
-                # رد قطعی کارت‌های کوتاه منو/راهنمای ۲-۳ کلمه‌ای و صفحات ثابت آموزشی
                 if len(norm_txt.split()) < 4:
                     continue
                 if any(normalize_persian(ph) in norm_txt for ph in CAFENET_STATIC_TITLE_PHRASES):
@@ -648,9 +801,22 @@ def extract_web_entries_from_soup(soup, web_url, base_domain, source_type):
             if source_type == "cafenet_news":
                 parsed_href = urlparse(href)
                 path_parts = [p for p in parsed_href.path.split("/") if p]
-                is_news_id_url = bool(re.search(r"/news/\d+/?$", parsed_href.path))
-                is_post_slug = (len(path_parts) >= 1 and len(path_parts[-1]) >= 4 and path_parts[-1] != "news")
-                in_content_block = bool(a_tag.find_parent(["article", "main", "h1", "h2", "h3", "h4", "li"]))
+                is_news_id_url = bool(
+                    re.search(r"/news(?:/[^/]+)?/\d+/?$", parsed_href.path, re.IGNORECASE)
+                    or (
+                        "/news" in parsed_href.path.lower()
+                        and re.search(r"(?:^|&)id=\d+", parsed_href.query, re.IGNORECASE)
+                    )
+                )
+                is_post_slug = (
+                    len(path_parts) >= 1
+                    and len(path_parts[-1]) >= 4
+                    and path_parts[-1].lower() != "news"
+                )
+                in_content_block = bool(
+                    a_tag.find_parent(["article", "main", "h1", "h2", "h3", "h4", "h5", "h6", "li"])
+                    or a_tag.find_parent("div", class_=re.compile(r"\bcard\b", re.IGNORECASE))
+                )
                 if is_news_id_url or (is_post_slug and (in_content_block or len(txt) >= 24)):
                     seen_urls.add(clean_href)
                     entries.append({
@@ -692,6 +858,7 @@ def extract_web_entries_from_soup(soup, web_url, base_domain, source_type):
 
     priority_tags = soup.select(
         "article a[href], main a[href], h1 a[href], h2 a[href], h3 a[href], h4 a[href], "
+        "h5 a[href], h6 a[href], .card-title a[href], "
         ".entry-title a[href], .post-title a[href], .news-title a[href]"
     )
     collect_from_tags(priority_tags)
@@ -742,6 +909,10 @@ def fetch_entries_from_source(source):
             resp = safe_http_get(web_url, timeout=15)
             last_status = resp.status_code
             if resp.status_code != 200:
+                continue
+
+            if _is_net120_url(web_url) and _is_net120_login_url(resp.url):
+                last_status = "نیازمند ورود/اشتراک (Login)"
                 continue
 
             parsed_url = urlparse(web_url)
@@ -920,6 +1091,9 @@ def fetch_article_details(url, fallback_summary):
     try:
         response = safe_http_get(url, timeout=15)
         if response.status_code != 200:
+            return {"text": fallback_summary, "image_urls": [], "published_at": None, "has_time": False}
+
+        if _is_net120_url(url) and _is_net120_login_url(response.url):
             return {"text": fallback_summary, "image_urls": [], "published_at": None, "has_time": False}
 
         soup = BeautifulSoup(response.content, "html.parser")

@@ -71,6 +71,9 @@ DANGLING_PERSIAN_END_WORDS = {
     "روی", "زیر", "بین", "نزد", "پیش", "پس", "همچون", "مانند",
 }
 
+# سال‌های عمومی که به‌تنهایی نشانه یکسان بودن دو خبر متفاوت در لایه ضدتکرار نیستند
+COMMON_YEAR_NUMBERS = {"1399", "1400", "1401", "1402", "1403", "1404", "1405", "1406", "1407"}
+
 # عبارت‌هایی که نشان می‌دهند خبر فقط مربوط به یک یا چند استان خاص/منتخب است نه کل کشور
 MULTI_PROVINCE_RESTRICTION_CUES = (
     "استان های منتخب", "استانهای منتخب", "استان های خاص", "استانهای خاص",
@@ -91,7 +94,7 @@ ALL_IRAN_ROLLOUT_MARKERS = (
     "همه استان", "31 استان", "سی و یک استان", "سراسر ایران",
 )
 
-# عبارت‌های خنثی که به معنی محدودیت جغرافیایی خبر نیستند
+# عبارت‌های خنثی که به معنی محدودیت جغرافیایی خبر نیستند (از جمله سامانه آموزشی گلستان پیام نور)
 NEUTRAL_GEO_PHRASES = (
     "خبرگزاری فارس",
     "خلیج فارس",
@@ -100,6 +103,28 @@ NEUTRAL_GEO_PHRASES = (
     "افق تهران",
     "بازار تهران",
     "بورس تهران",
+    "سیستم گلستان",
+    "سامانه گلستان",
+    "سایت گلستان",
+    "پرتال گلستان",
+    "پورتال گلستان",
+    "درگاه گلستان",
+    "سیستم جامع گلستان",
+    "سامانه جامع گلستان",
+    "اموزش گلستان",
+    "آموزش گلستان",
+    "گلستان پیام نور",
+    "پیام نور و گلستان",
+    "نرم افزار گلستان",
+    "ورود به گلستان",
+    "از طریق گلستان",
+)
+
+# الگوهای ترکیبی سامانه گلستان دانشگاهی (بدون دست زدن به «استان گلستان» یا «دانشگاه گلستان»)
+NEUTRAL_GEO_REGEXES = (
+    re.compile(r"(?:سیستم|سامانه|سایت|پرتال|پورتال|درگاه)\s+(?:جامع\s+)?(?:اموزشی\s+)?گلستان"),
+    re.compile(r"گلستان\s+(?:دانشگاه\s+)?پیام\s+نور"),
+    re.compile(r"گزارش\s+\d+\s+(?:در\s+)?(?:سیستم\s+|سامانه\s+)?گلستان"),
 )
 
 UNAMBIGUOUS_MONTH_NUMS = {
@@ -224,6 +249,27 @@ def is_hollow_teaser_output(ai_output):
     return False
 
 
+def extract_channel_headline(final_post):
+    """استخراج تیتر واقعی خط اول پست ساخته‌شده توسط ربات برای تقویت ضدتکرار بین منابع"""
+    if not final_post:
+        return ""
+    for ln in final_post.splitlines():
+        cleaned = ln.strip()
+        if cleaned and not cleaned.startswith("#"):
+            cleaned = re.sub(r"^[^\w\u0600-\u06FF]+", "", cleaned).strip()
+            return cleaned[:180]
+    return ""
+
+
+def format_published_entry_for_ai(item):
+    """ترکیب تیتر منبع و تیتر واقعی منتشرشده در کانال در فهرست ۷۰تایی ضدتکرار AI"""
+    raw_t = (item.get("title") or "").strip()
+    ch_t = (item.get("channel_headline") or "").strip()
+    if ch_t and normalize_persian(ch_t) != normalize_persian(raw_t):
+        return f"{raw_t} | تیتر منتشرشده در کانال: {ch_t}"
+    return raw_t
+
+
 def has_exact_phrase(padded_text, phrase):
     norm_phrase = normalize_persian(phrase)
     if not norm_phrase:
@@ -232,10 +278,12 @@ def has_exact_phrase(padded_text, phrase):
 
 
 def _clean_text_for_geo_scan(text):
-    """نرمال‌سازی متن و حذف عبارت‌های خنثی (مثل «به وقت تهران»، «خبرگزاری فارس» و «خلیج فارس») پیش از تحلیل جغرافیایی"""
+    """نرمال‌سازی متن و حذف عبارت‌های خنثی (مثل سیستم گلستان، به وقت تهران، خبرگزاری فارس و خلیج فارس) پیش از بررسی جغرافیایی"""
     norm = normalize_persian(text)
     for ph in NEUTRAL_GEO_PHRASES:
         norm = norm.replace(normalize_persian(ph), " ")
+    for rx in NEUTRAL_GEO_REGEXES:
+        norm = rx.sub(" ", norm)
     norm = re.sub(r"\s+", " ", norm).strip()
     return f" {norm} "
 
@@ -462,39 +510,58 @@ def extract_core_tokens(title):
 
 
 def is_similar_to_published_news(new_title, published_items):
-    """لایه ضدتکرار دقیق بین تمام منابع (آنلاین‌کافه، کافی‌نتی، ایسنا، مهر و...)"""
+    """لایه ضدتکرار اصلاح‌شده با Jaccard + مقایسه هم‌زمان با تیتر منبع و تیتر واقعی منتشرشده در کانال (بدون حذف اشتباهی روی تیترهای کوتاه)"""
     new_tokens = set(extract_core_tokens(new_title))
     if len(new_tokens) < 2:
         return False, ""
 
     padded_new = f" {normalize_persian(new_title)} "
-    new_numbers = {t for t in new_tokens if t.isdigit()}
+    new_distinct_nums = {t for t in new_tokens if t.isdigit()} - COMMON_YEAR_NUMBERS
 
     for item in published_items[-180:]:
-        old_title = item.get("title", "")
-        old_tokens = set(extract_core_tokens(old_title))
-        if len(old_tokens) < 2:
-            continue
+        raw_old_title = (item.get("title") or "").strip()
+        ch_old_headline = (item.get("channel_headline") or "").strip()
 
-        common = new_tokens.intersection(old_tokens)
-        smaller_len = min(len(new_tokens), len(old_tokens))
-        overlap_ratio = len(common) / smaller_len if smaller_len > 0 else 0
-
-        is_match = (overlap_ratio >= 0.72 and len(common) >= 2) or (
-            bool(new_numbers.intersection({t for t in old_tokens if t.isdigit()}))
-            and len(common) >= 3
-            and overlap_ratio >= 0.60
-        )
-
-        if is_match:
-            padded_old = f" {normalize_persian(old_title)} "
-            is_new_update = any(
-                has_exact_phrase(padded_new, upd) and not has_exact_phrase(padded_old, upd)
-                for upd in config.UPDATE_EXCEPTION_KEYWORDS
-            )
-            if is_new_update:
+        candidate_texts = [t for t in (raw_old_title, ch_old_headline) if t]
+        for cand_title in candidate_texts:
+            old_tokens = set(extract_core_tokens(cand_title))
+            if len(old_tokens) < 2:
                 continue
-            return True, old_title
+
+            common = new_tokens.intersection(old_tokens)
+            common_cnt = len(common)
+            if common_cnt < 2:
+                continue
+
+            smaller_len = min(len(new_tokens), len(old_tokens))
+            larger_len = max(len(new_tokens), len(old_tokens))
+            union_len = len(new_tokens.union(old_tokens))
+            overlap_min = common_cnt / smaller_len if smaller_len > 0 else 0.0
+            jaccard = common_cnt / union_len if union_len > 0 else 0.0
+
+            old_distinct_nums = {t for t in old_tokens if t.isdigit()} - COMMON_YEAR_NUMBERS
+            has_shared_distinct_num = bool(new_distinct_nums.intersection(old_distinct_nums))
+
+            if common_cnt == 2:
+                # جلوگیری از تله تیترهای کوتاه ۲ کلمه‌ای (مثل «تامین اجتماعی»): فقط وقتی هر دو تیتر بسیار کوتاه و نزدیک باشند
+                is_match = (larger_len <= 3 and jaccard >= 0.66)
+            else:
+                is_match = (
+                    (overlap_min >= 0.72 and jaccard >= 0.42)
+                    or (common_cnt >= 4 and overlap_min >= 0.65 and jaccard >= 0.35)
+                    or (has_shared_distinct_num and common_cnt >= 3 and overlap_min >= 0.60 and jaccard >= 0.30)
+                    or (has_shared_distinct_num and common_cnt >= 4 and overlap_min >= 0.55)
+                )
+
+            if is_match:
+                padded_old = f" {normalize_persian(cand_title)} "
+                is_new_update = any(
+                    has_exact_phrase(padded_new, upd) and not has_exact_phrase(padded_old, upd)
+                    for upd in config.UPDATE_EXCEPTION_KEYWORDS
+                )
+                if is_new_update:
+                    continue
+                return True, cand_title
 
     return False, ""
 
@@ -523,6 +590,7 @@ def load_posted_history():
                     published_items = [
                         {
                             "title": t,
+                            "channel_headline": "",
                             "source": "آرشیو قبلی",
                             "tokens": extract_core_tokens(t),
                             "time": "",
@@ -593,7 +661,7 @@ def register_seen(history, seen_links, seen_titles, link, title):
     save_posted_history(history)
 
 
-def register_published(history, seen_links, seen_titles, link, title, source_name):
+def register_published(history, seen_links, seen_titles, link, title, source_name, channel_headline=""):
     canon_link = canonicalize_url(link)
     if canon_link and canon_link not in seen_links:
         history["seen_links"].append(canon_link)
@@ -604,6 +672,7 @@ def register_published(history, seen_links, seen_titles, link, title, source_nam
     history["published_items"].append(
         {
             "title": title,
+            "channel_headline": channel_headline,
             "source": source_name,
             "tokens": extract_core_tokens(title),
             "time": datetime.now().strftime("%Y-%m-%d %H:%M"),
@@ -681,7 +750,7 @@ def compute_smart_sleep_seconds():
 
 
 def generate_channel_post(title, article_text, published_titles, source_type="rss", pub_date_str="نامشخص"):
-    """داوری دقیق، فیلتر سخت‌گیرانه استانی و ضدتکرار، نگارش جذاب مخصوص روبیکا و قفل ضدبریدگی"""
+    """داوری دقیق، استثنای استخدامی همدان، فیلتر سخت‌گیرانه استانی و ضدتکرار، حفظ دقیق سبک نگارش فعلی و قفل ضدبریدگی"""
     headers = {
         "Authorization": f"Bearer {config.GAPGPT_API_KEY}",
         "Content-Type": "application/json",
@@ -712,9 +781,10 @@ def generate_channel_post(title, article_text, published_titles, source_type="rs
         has_exact_phrase(padded_title, loc) for loc in config.HAMEDAN_LOCATIONS
     )
     is_hamedan_uni_source = source_type == "university_hamedan"
+    is_hamedan_job_source = source_type == "hamedan_recruitment"
 
-    if title_explicitly_hamedan:
-        geo_hint = "نام استان یا شهرهای همدان صراحتاً در تیتر ذکر شده است (قطعاً مجاز از نظر جغرافیایی — کد SKIP_LOCAL نده)."
+    if title_explicitly_hamedan or is_hamedan_job_source:
+        geo_hint = "نام استان یا شهرهای همدان صراحتاً در تیتر یا منبع ذکر شده است (قطعاً مجاز از نظر جغرافیایی — کد SKIP_LOCAL نده)."
     elif is_hamedan_uni_source:
         geo_hint = "این خبر از منبع رسمی دانشگاهی استان همدان دریافت شده است (مرتبط با همدان و مجاز — کد SKIP_LOCAL نده)."
     else:
@@ -740,16 +810,17 @@ def generate_channel_post(title, article_text, published_titles, source_type="rs
    - اگر خبر درباره رویدادهای کشورهای خارجی است، فقط کلمه SKIP بنویس.
 
 ۲. ممنوعیت مطلق پست‌های تیزر و ناقص:
-   - اگر متن زیر صرفاً یک جمله تیزر تبلیغاتی است (مثل «در این گزارش شرایط ... را بخوانید») و هیچ جزئیات واقعی و کاربردی (شرایط، مبالغ، زمان‌بندی، نحوه ثبت‌نام یا نام سامانه) ندارد، حتماً فقط کلمه SKIP بنویس.
+   - اگر متن زیر صرفاً یک جمله تیزر تبلیغاتی است (مثل «در این گزارش شرایط ... را بخوانید») و هیچ جزئیات واقعی و کاربردی (شرایط، مبالغ، زمان‌بندی، نحوه ثبت‌نام، شماره تماس/واتساپ ارسال رزومه یا نام سامانه) ندارد، حتماً فقط کلمه SKIP بنویس.
 
-۳. قانون طلایی اقدام الکترونیکی / کافی‌نتی + استثنای یارانه و کالابرگ:
-   - استثنای مجاز (یارانه، کالابرگ و سهام عدالت): هر اطلاعیه معتبر دارای جزئیات درباره زمان واریز یارانه نقدی، شارژ کالابرگ، دهک‌بندی، نحوه اعتراض به دهک یا سود سهام عدالت را منتشر کن.
-   - تمام ۲۳ حوزه دیگر: اگر خبر دارای جزئیات واقعی درباره ثبت‌نام آزمون یا دانشگاه، انتخاب واحد، حذف و اضافه، شرایط دریافت و ثبت‌نام وام بانکی، طرح فروش خودرو، استخدام سراسری یا همدان، بارگذاری احکام بازنشستگان، دریافت کارت/گواهی/مجوز یا ثبت/اصلاح اطلاعات در یک سامانه آنلاین است، منتشرش کن.
+۳. قانون طلایی اقدام الکترونیکی / کافی‌نتی + دو استثنای مجاز:
+   - استثنای مجاز ۱ (یارانه، کالابرگ و سهام عدالت): هر اطلاعیه معتبر دارای جزئیات درباره زمان واریز یارانه نقدی، شارژ کالابرگ، دهک‌بندی، نحوه اعتراض به دهک یا سود سهام عدالت را منتشر کن.
+   - استثنای مجاز ۲ (آگهی‌های استخدامی استان و شهرهای همدان): هر آگهی استخدامی معتبر در استان همدان و شهرهای آن را — حتی اگر مربوط به شرکت خصوصی، فروشگاه یا مؤسسه باشد و روش ارتباط یا ارسال رزومه آن صرفاً شماره تماس، واتساپ، تلگرام، ایتا، روبیکا یا مراجعه حضوری باشد (بدون سامانه دولتی) — حتماً منتشر کن و هرگز با SKIP رد نکن! (عنوان شغلی، شرایط اصلی و شماره تماس/واتساپ یا راه ارتباطی موجود در متن را دقیقاً بیاور و هشتگ #استخدامی #اخبار_همدان را قرار بده).
+   - تمام حوزه‌های دیگر: اگر خبر دارای جزئیات واقعی درباره ثبت‌نام آزمون یا دانشگاه، انتخاب واحد، حذف و اضافه، شرایط دریافت و ثبت‌نام وام بانکی، طرح فروش خودرو، استخدام دولتی/بانکی/نظامی سراسری، بارگذاری احکام بازنشستگان، دریافت کارت/گواهی/مجوز یا ثبت/اصلاح اطلاعات در یک سامانه آنلاین است، منتشرش کن.
    - اگر خبر فقط گزارش تحلیلی اقتصادی، مصاحبه سیاسی، معرفی محصول آینده یا خبر حوادث است، فقط کلمه SKIP بنویس.
 
 ۴. فیلتر جغرافیایی سخت‌گیرانه (بسیار مهم — یک استان یا چند استان خاص):
    - فقط و فقط در این ۳ حالت خبر از نظر جغرافیایی مجاز است:
-     الف) خبر کاملاً سراسری در کل کشور (شامل همه استان‌های ایران و همدان) باشد؛ مثل فروش خودرو سراسری، یارانه و کالابرگ سراسری، آزمون‌های سنجش/پیام نور/آزاد سراسری و وام‌های سراسری.
+     الف) خبر کاملاً سراسری در کل کشور (شامل همه استان‌های ایران و همدان) باشد؛ مثل فروش خودرو سراسری، یارانه و کالابرگ سراسری، آزمون‌های سنجش/پیام نور/آزاد سراسری و وام‌های سراسری (توجه: عبارت «سیستم گلستان / سامانه گلستان» نام سامانه دانشگاه پیام نور است و ربطی به استان گلستان ندارد).
      ب) خبر مختص استان همدان یا شهرهای استان همدان باشد.
      ج) خبر مربوط به چند استان خاص باشد و نام «همدان» صراحتاً جزو آن استان‌ها ذکر شده باشد.
    - در هر دو حالت زیر، حتماً و بدون استثنا فقط کلمه SKIP_LOCAL بنویس (حتی اگر موضوع آن وام، مسکن، استخدام، یارانه، مدارس، دانشگاه یا خدمات دولتی باشد):
@@ -761,7 +832,7 @@ def generate_channel_post(title, article_text, published_titles, source_type="rs
    - فقط زمانی کلمه SKIP_EXPIRED بنویس که در متن خبر صراحتاً نوشته شده باشد مهلت اقدام آن در گذشته تمام شده است.
 
 ۶. بررسی سخت‌گیرانه تکراری نبودن موضوع در تمام منابع:
-   لیست ۷۰ تیتر واقعی اخیری که قبلاً در کانال ما منتشر شده‌اند:
+   لیست ۷۰ تیتر واقعی اخیری که قبلاً در کانال ما منتشر شده‌اند (همراه با تیتر واقعی منتشرشده در کانال):
    {recent_list_str}
 
    - توجه: ربات ما هم‌زمان سایت‌های تخصصی کافی‌نت و خبرگزاری‌های بزرگ (ایسنا، مهر، اقتصادآنلاین و...) را رصد می‌کند؛ بنابراین ممکن است یک بخشنامه یا رویداد واحد با دو تیتر متفاوت در دو سایت منتشر شده باشد.
@@ -777,7 +848,7 @@ def generate_channel_post(title, article_text, published_titles, source_type="rs
    - زبان روان به جای کپی‌پیست اداری: عبارت‌های خشک و سنگین اداری/حقوقی را به فارسی سلیس و قابل فهم برگردان (مثلاً اگر مبلغی به ریال است، معادل دقیق تومانی آن را در پرانتز کنارش بنویس تا مخاطب راحت متوجه شود)، اما هیچ عدد، تاریخ، قیمت یا شرطی را از خودت حدس نزن و اضافه نکن؛ وفاداری ۱۰۰ درصدی به واقعیت متن الزامی است.
    - طول ایده‌آل و پایان کامل: متن را شلوغ و طولانی نکن (حدود ۵ تا ۸ بخش کوتاه و دقیق کافی است) و حتماً همه جمله‌ها را کامل به پایان برسان.
    - خط آخر بدنه (دعوت به اقدام هوشمندانه): در پایان بدنه، یک جمله کوتاه و صمیمی با ایموجی 💡 اضافه کن که مخاطب را برای انجام ثبت‌نام، استعلام یا پیگیری آنلاین همین موضوع به خدمات کافی‌نت آراد راهنمایی کند (بدون نوشتن آدرس، شماره تماس یا آیدی کانال، چون فوتر کامل به‌طور خودکار در پایین اضافه می‌شود).
-   - ممنوعیت مطلق ذکر نام یا لینک سایت منبع خبری (مثل آنلاین کافه، دستیار کافی‌نت، کافی‌نتی، اقتصادآنلاین، تجارت‌نیوز، پدال، مهر، ایسنا، آنا و...).
+   - ممنوعیت مطلق ذکر نام یا لینک سایت منبع خبری (مثل آنلاین کافه، دستیار کافی‌نت، کافی‌نتی، نت ۱۲۰، اقتصادآنلاین، تجارت‌نیوز، پدال، مهر، ایسنا، آنا و...).
 
 تیتر خبر: {title}
 وضعیت جغرافیایی: {geo_hint}
@@ -794,6 +865,7 @@ def generate_channel_post(title, article_text, published_titles, source_type="rs
                     "content": (
                         f"تو سردبیر و کپی‌رایتر حرفه‌ای کانال تخصصی کافی‌نت آراد در استان همدان هستی. امروز {today_full_str} است. "
                         "پست‌ها را با لحنی روان، جذاب، خوش‌خوان و بدون هیچ علامت Markdown (بدون ** یا *) مخصوص پیام‌رسان روبیکا بنویس، "
+                        "آگهی‌های استخدامی معتبر استان همدان (حتی شرکت‌های خصوصی با شماره تماس یا واتساپ) را منتشر کن، "
                         "اخبار یک یا چند استان خاص بدون همدان را حتماً با SKIP_LOCAL و اخبار تکراری را با DUPLICATE رد کن، "
                         "جمله‌ها را کاملاً تمام کن و نام هیچ سایت منبع خبری را ذکر نکن."
                     ),
@@ -873,7 +945,11 @@ def run_single_cycle():
 
     seen_links = {canonicalize_url(l) for l in history["seen_links"]}
     seen_titles = set(history["seen_titles"])
-    published_titles = [item.get("title", "") for item in history["published_items"]]
+    published_titles = [
+        format_published_entry_for_ai(item)
+        for item in history["published_items"]
+        if item.get("title")
+    ]
 
     quota_exhausted = False
 
@@ -1057,8 +1133,19 @@ def run_single_cycle():
                 if send_post_to_rubika(final_post, verified_images=verified_images):
                     mode_label = f"همراه با {len(verified_images)} تصویر بخشنامه" if verified_images else "به‌صورت متنی"
                     print(f"   ✅ پست با موفقیت ({mode_label}) در کانال {config.CHANNEL_DISPLAY_ID} منتشر شد!")
-                    register_published(history, seen_links, seen_titles, link, title, source_name)
-                    published_titles.append(title)
+                    ch_headline = extract_channel_headline(final_post)
+                    register_published(
+                        history,
+                        seen_links,
+                        seen_titles,
+                        link,
+                        title,
+                        source_name,
+                        channel_headline=ch_headline,
+                    )
+                    published_titles.append(
+                        format_published_entry_for_ai({"title": title, "channel_headline": ch_headline})
+                    )
                     stats["published"] += 1
                     if verified_images:
                         stats["published_with_images"] += 1

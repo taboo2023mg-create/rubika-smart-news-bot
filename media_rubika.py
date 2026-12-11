@@ -1,6 +1,7 @@
 import time
 import base64
 import struct
+from urllib.parse import urlsplit, urlunsplit, quote
 import requests
 import config
 from scraper import safe_http_get
@@ -16,6 +17,30 @@ MAX_HORIZONTAL_BANNER_RATIO = 2.8
 MAX_VERTICAL_CIRCULAR_RATIO = 5.8
 
 VISION_MODELS = ["gpt-4o-mini", "gemini-2.5-flash"]
+
+
+def _sanitize_ascii_url(url):
+    """تبدیل ایمن حروف فارسی/یونیکد در URL و هدر Referer به Percent-Encoding برای جلوگیری قطعی از خطای latin-1"""
+    if not url:
+        return ""
+    try:
+        parts = urlsplit(url.strip())
+        safe_path = quote(parts.path, safe="/:@!$&'()*+,;=-._~%")
+        safe_query = quote(parts.query, safe="=&/:@!$&'()*+,;=-._~%?")
+        safe_frag = quote(parts.fragment, safe="/:@!$&'()*+,;=-._~%")
+        sanitized = urlunsplit((parts.scheme, parts.netloc, safe_path, safe_query, safe_frag))
+        sanitized.encode("latin-1")
+        return sanitized
+    except Exception:
+        try:
+            parts = urlsplit(url.strip())
+            if parts.scheme and parts.netloc:
+                fallback = f"{parts.scheme}://{parts.netloc}/"
+                fallback.encode("latin-1")
+                return fallback
+        except Exception:
+            pass
+        return ""
 
 
 def send_admin_alert(alert_key, message_text):
@@ -78,7 +103,7 @@ def get_image_dimensions_and_mime(img_bytes):
         return None, None, None, None
 
     if img_bytes.startswith(b"\x89PNG\r\n\x1a\n") and len(img_bytes) >= 24:
-        width, height = struct.unpack("!II", img_bytes[16:24])
+        width, height = struct.unpack("!II", img_bytes)
         return width, height, "image/png", "png"
 
     if img_bytes.startswith(b"\xff\xd8"):
@@ -110,18 +135,18 @@ def get_image_dimensions_and_mime(img_bytes):
                 return width, height, "image/jpeg", "jpg"
             idx += seg_len
 
-    if img_bytes.startswith(b"RIFF") and img_bytes[8:12] == b"WEBP" and len(img_bytes) >= 30:
-        chunk_type = img_bytes[12:16]
+    if img_bytes.startswith(b"RIFF") and img_bytes == b"WEBP" and len(img_bytes) >= 30:
+        chunk_type = img_bytes
         if chunk_type == b"VP8X" and len(img_bytes) >= 30:
-            w = 1 + int.from_bytes(img_bytes[24:27], "little")
-            h = 1 + int.from_bytes(img_bytes[27:30], "little")
+            w = 1 + int.from_bytes(img_bytes, "little")
+            h = 1 + int.from_bytes(img_bytes, "little")
             return w, h, "image/webp", "webp"
         if chunk_type == b"VP8 " and len(img_bytes) >= 30:
-            w = struct.unpack("<H", img_bytes[26:28])[0] & 0x3FFF
-            h = struct.unpack("<H", img_bytes[28:30])[0] & 0x3FFF
+            w = struct.unpack("<H", img_bytes)[0] & 0x3FFF
+            h = struct.unpack("<H", img_bytes)[0] & 0x3FFF
             return w, h, "image/webp", "webp"
         if chunk_type == b"VP8L" and len(img_bytes) >= 25:
-            bits = struct.unpack("<I", img_bytes[21:25])[0]
+            bits = struct.unpack("<I", img_bytes)[0]
             w = (bits & 0x3FFF) + 1
             h = ((bits >> 14) & 0x3FFF) + 1
             return w, h, "image/webp", "webp"
@@ -130,10 +155,12 @@ def get_image_dimensions_and_mime(img_bytes):
 
 
 def _download_and_validate_image_with_reason(img_url, referer_url=""):
-    """دانلود تصویر در رم و اعتبارسنجی فنی با گزارش دلیل دقیق رد شدن"""
+    """دانلود تصویر در رم و اعتبارسنجی فنی با هدرهای ایمن ASCII و گزارش دلیل دقیق رد شدن"""
     try:
-        extra_headers = {"Referer": referer_url} if referer_url else None
-        resp = safe_http_get(img_url, timeout=18, extra_headers=extra_headers)
+        safe_img_url = _sanitize_ascii_url(img_url) or img_url
+        safe_referer = _sanitize_ascii_url(referer_url)
+        extra_headers = {"Referer": safe_referer} if safe_referer else None
+        resp = safe_http_get(safe_img_url, timeout=18, extra_headers=extra_headers)
         if resp.status_code != 200:
             return None, f"خطای دانلود HTTP {resp.status_code}"
 
@@ -161,7 +188,7 @@ def _download_and_validate_image_with_reason(img_url, referer_url=""):
             return None, f"نوار عمودی غیرمتعارف ({width}x{height})"
 
         return {
-            "url": img_url,
+            "url": safe_img_url,
             "bytes": img_bytes,
             "mime": mime,
             "ext": ext,
