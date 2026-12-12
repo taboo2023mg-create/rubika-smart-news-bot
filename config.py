@@ -19,7 +19,7 @@ GAPGPT_URL = "https://api.gapgpt.ir/v1/chat/completions"
 HISTORY_FILE = (os.getenv("HISTORY_FILE") or "").strip() or os.path.join(BASE_DIR, "posted_news.json")
 MAX_POSTS_PER_RUN = 5            # حداکثر ۵ پست در هر دور ۱۵ دقیقه‌ای
 MAX_POSTS_PER_SOURCE = 1         # حداکثر ۱ پست از هر سایت در هر دور
-CHECK_INTERVAL_MINUTES = 15      # فاصله زمانی بررسی خودکار اخبار (به دقیقه)
+CHECK_INTERVAL_MINUTES = int(os.getenv("CHECK_INTERVAL_MINUTES", "30"))      # فاصله زمانی بررسی خودکار اخبار (به دقیقه)
 # اولویت با gemini-2.5-flash به دلیل درک بسیار دقیق‌تر زبان فارسی، تقویم شمسی و جغرافیای ایران
 MODELS_TO_TRY = ["gemini-2.5-flash", "gpt-4o-mini"]
 
@@ -35,9 +35,9 @@ ADMIN_CHAT_ID = (os.getenv("ADMIN_CHAT_ID") or "").strip()
 ALERT_COOLDOWN_SECONDS = 3600    # ارسال هر نوع هشدار حداکثر یک‌بار در ساعت
 
 # ۳. تنظیمات استخراج و ارسال هوشمند تصاویر بخشنامه‌ها و جداول قیمت
-ENABLE_CIRCULAR_IMAGES = True    # فعال/غیرفعال کردن ارسال عکس بخشنامه‌ها
+ENABLE_CIRCULAR_IMAGES = os.getenv("ENABLE_CIRCULAR_IMAGES", "false").strip().lower() in ("1", "true", "yes")    # فعال/غیرفعال کردن ارسال عکس بخشنامه‌ها
 IMAGE_SCOPE = "all"              # مقادیر مجاز: "all" (همه بخشنامه‌ها و جداول) یا "cars_only" (فقط طرح‌های خودرو)
-USE_VISION_VERIFICATION = True   # تایید بینایی عکس با هوش مصنوعی (جلوگیری از ارسال عکس تزئینی و بنر تبلیغاتی)
+USE_VISION_VERIFICATION = os.getenv("USE_VISION_VERIFICATION", "false").strip().lower() in ("1", "true", "yes")   # تایید بینایی عکس با هوش مصنوعی (جلوگیری از ارسال عکس تزئینی و بنر تبلیغاتی)
 MAX_IMAGES_PER_POST = 2          # حداکثر تعداد عکس بخشنامه برای هر پست
 MAX_CANDIDATE_IMAGES = 4         # حداکثر تعداد عکس کاندید که از بدنه هر مقاله بررسی می‌شوند
 MIN_IMAGE_BYTES = 18 * 1024      # حداقل حجم تصویر (۱۸ کیلوبایت - حذف آیکون‌ها)
